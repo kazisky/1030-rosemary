@@ -24,6 +24,69 @@ pub enum Fill {
     Overwritten,
 }
 
+/// Whether allocations may spill into host memory when device-local memory is
+/// exhausted. Enabled by the low-memory profile, and settable on its own.
+pub(super) fn host_memory_fallback() -> bool {
+    #[static_init::dynamic]
+    static ENABLED: bool = match std::env::var("ROSEMARY_METAL_HOST_MEMORY_FALLBACK") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some(),
+    };
+
+    *ENABLED
+}
+
+/// The best memory type to spill an allocation the device-local heaps no
+/// longer have room for: a large system-memory heap before a small mappable
+/// video-memory window, and a type the device can reach at all before one it
+/// cannot.
+///
+/// `HOST_VISIBLE` is a preference here, not a requirement: on some drivers the
+/// system-memory types an optimal-tiled image may use carry no property flags
+/// at all, and requiring host visibility would leave textures with nowhere to
+/// spill.
+fn fallback_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    exclude: u32,
+) -> Option<u32> {
+    // Another type in the heap that just failed would fail the same way: the
+    // heap, not the type, is what ran out.
+    let full_heap = memory.memory_types[exclude as usize].heap_index;
+    (0..memory.memory_type_count)
+        .filter(|index| *index != exclude && bits & (1 << index) != 0)
+        .filter(|index| memory.memory_types[*index as usize].heap_index != full_heap)
+        .max_by_key(|index| {
+            let memory_type = &memory.memory_types[*index as usize];
+            let heap = &memory.memory_heaps[memory_type.heap_index as usize];
+            let flags = memory_type.property_flags;
+            (
+                !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+                heap.size,
+                flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
+                flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT),
+                std::cmp::Reverse(*index),
+            )
+        })
+}
+
+/// Say once that device-local memory ran out and later resources live in
+/// system memory, which is slow but better than the guest dying.
+pub(super) fn note_memory_fallback(bytes: u64) {
+    #[static_init::dynamic]
+    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "rosemary: Metal: device-local memory is full; placing later resources in system memory (ROSEMARY_METAL_HOST_MEMORY_FALLBACK)"
+        );
+    }
+    crate::stats::add(crate::stats::Counter::HostFallbackBytes, bytes);
+}
+
 impl Gpu {
     pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
@@ -48,6 +111,11 @@ impl Gpu {
             })
             .or_else(|| self.memory_type(bits, local))
             .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()))
+    }
+
+    /// A memory type a device-local image or buffer can spill into.
+    pub(super) fn fallback_memory_type(&self, bits: u32, exclude: u32) -> Option<u32> {
+        fallback_memory_type(&self.memory, bits, exclude)
     }
 
     /// A Metal buffer: host visible so `-contents` can hand the guest a
@@ -95,11 +163,33 @@ impl Gpu {
         });
         // SAFETY: the buffer was just created by this device.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(*buffer) };
-        let heap = match private {
-            true => self.private_buffer_heap(requirements.memory_type_bits)?,
+        let mut host_fallback = false;
+        let mut heap = match private {
+            true => match self.private_buffer_heap(requirements.memory_type_bits) {
+                Ok(heap) => heap,
+                Err(_) if host_memory_fallback() => {
+                    host_fallback = true;
+                    self.buffer_heap(requirements.memory_type_bits)?
+                }
+                Err(reason) => return Err(reason),
+            },
             false => self.buffer_heap(requirements.memory_type_bits)?,
         };
-        let allocation = heap.allocate(&self.device, requirements.size, requirements.alignment)?;
+        let mut allocation = heap.allocate(&self.device, requirements.size, requirements.alignment);
+        if allocation.is_err() && private && !host_fallback && host_memory_fallback() {
+            let host = self.buffer_heap(requirements.memory_type_bits)?;
+            if let Ok(host_allocation) =
+                host.allocate(&self.device, requirements.size, requirements.alignment)
+            {
+                heap = host;
+                host_fallback = true;
+                allocation = Ok(host_allocation);
+            }
+        }
+        let allocation = allocation?;
+        if host_fallback {
+            note_memory_fallback(requirements.size);
+        }
         let allocation = Guard::new(allocation, |allocation| {
             heap.free(&self.device, allocation);
         });
@@ -118,9 +208,15 @@ impl Gpu {
         let gpu_buffer = GpuBuffer {
             buffer,
             allocation,
-            contents: allocation.contents,
+            // A private buffer which spilled into host memory still reads as
+            // `nil` from `-contents`, as a private one does on a Mac.
+            contents: match private {
+                true => std::ptr::null_mut(),
+                false => allocation.contents,
+            },
             length,
             private,
+            host_fallback,
             placement: None,
         };
         if zeroed && !allocation.pristine {
@@ -206,9 +302,9 @@ impl Gpu {
     pub(super) fn destroy_buffer_now(&self, buffer: GpuBuffer) {
         // SAFETY: the caller guarantees the buffer is idle.
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
-        let heap = match buffer.private {
-            true => self.private_buffers.get(),
-            false => self.buffers.get(),
+        let heap = match (buffer.private, buffer.host_fallback) {
+            (true, false) => self.private_buffers.get(),
+            _ => self.buffers.get(),
         };
         if let Some(heap) = heap {
             heap.free(&self.device, buffer.allocation);
@@ -309,6 +405,35 @@ impl Gpu {
         let memory_type = self
             .private_memory_type(requirements.memory_type_bits)
             .ok_or("no Vulkan memory type admits the texture")?;
+        match self.bind_image_to(image, requirements, dedicated, memory_type) {
+            Ok(binding) => Ok(binding),
+            Err(reason) if host_memory_fallback() => {
+                let Some(fallback) =
+                    self.fallback_memory_type(requirements.memory_type_bits, memory_type)
+                else {
+                    return Err(reason);
+                };
+                match self.bind_image_to(image, requirements, dedicated, fallback) {
+                    Ok(binding) => {
+                        note_memory_fallback(requirements.size);
+                        Ok(binding)
+                    }
+                    Err(fallback) => Err(format!(
+                        "{reason}; system-memory fallback failed with {fallback}"
+                    )),
+                }
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    fn bind_image_to(
+        &self,
+        image: vk::Image,
+        requirements: &vk::MemoryRequirements,
+        dedicated: bool,
+        memory_type: u32,
+    ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
         let heap = &self.private_images[memory_type as usize];
         let heap = heap.get_or_init(|| Heap::new(memory_type, false));
         // A heap which cannot allocate another block may still leave room
@@ -532,34 +657,50 @@ impl Gpu {
             unsafe { self.device.destroy_image(image, None) };
         });
         let (requirements, dedicated) = self.image_memory_requirements(*image);
-        let (memory, placement) = match placed {
-            None => {
-                let memory = self.bind_private_image(*image, &requirements, dedicated)?;
-                let memory = Guard::new(memory, |(memory, heap)| {
-                    if let Some(memory) = memory {
-                        // SAFETY: memory of this device's, bound to nothing
-                        // which survives.
-                        unsafe { self.device.free_memory(memory, None) };
-                    }
-                    if let Some((memory_type, allocation)) = heap {
-                        self.private_images[memory_type as usize]
-                            .get()
-                            .expect("the heap the range came from")
-                            .free(&self.device, allocation);
-                    }
-                });
-                (Some(memory), None)
-            }
-            Some((placement, offset)) => {
-                placement.admits(&requirements, offset)?;
-                // SAFETY: a fresh, unbound image, and a range of the heap's
-                // memory `admits` checked.
-                unsafe {
-                    self.device
-                        .bind_image_memory(*image, placement.memory, offset)
+        let bind_unplaced = || {
+            let memory = self.bind_private_image(*image, &requirements, dedicated)?;
+            let memory = Guard::new(memory, |(memory, heap)| {
+                if let Some(memory) = memory {
+                    // SAFETY: memory of this device's, bound to nothing
+                    // which survives.
+                    unsafe { self.device.free_memory(memory, None) };
                 }
-                .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
-                (None, Some(placement))
+                if let Some((memory_type, allocation)) = heap {
+                    self.private_images[memory_type as usize]
+                        .get()
+                        .expect("the heap the range came from")
+                        .free(&self.device, allocation);
+                }
+            });
+            Ok::<_, String>(memory)
+        };
+        let (memory, placement) = match placed {
+            None => (Some(bind_unplaced()?), None),
+            Some((placement, offset)) => {
+                match placement.admits(&requirements, offset) {
+                    Ok(()) => {
+                        // SAFETY: a fresh, unbound image, and a range of the
+                        // heap's memory `admits` checked.
+                        unsafe {
+                            self.device
+                                .bind_image_memory(*image, placement.memory, offset)
+                        }
+                        .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
+                        (None, Some(placement))
+                    }
+                    // A placement heap is one allocation the guest sized
+                    // ahead of time, so it can be full while the adapter has
+                    // room left; give the texture its own memory instead of
+                    // failing the call. This only differs from Metal if the
+                    // guest aliased the range with another resource.
+                    Err(reason) if host_memory_fallback() => {
+                        report_once(format!(
+                            "a placement heap could not hold a texture ({reason}); giving it memory of its own"
+                        ));
+                        (Some(bind_unplaced()?), None)
+                    }
+                    Err(reason) => return Err(reason),
+                }
             }
         };
         let aspect = aspect_of(description.format);
@@ -1247,6 +1388,66 @@ fn single_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_properties() -> vk::PhysicalDeviceMemoryProperties {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            memory_type_count: 3,
+            ..Default::default()
+        };
+        memory.memory_heaps[0].size = 2 << 30;
+        memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        memory.memory_heaps[1].size = 8 << 30;
+        memory.memory_heaps[2].size = 246 << 20;
+        memory.memory_heaps[2].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        memory.memory_types[0].heap_index = 0;
+        memory.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        memory.memory_types[1].heap_index = 1;
+        memory.memory_types[1].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        memory.memory_types[2].heap_index = 2;
+        memory.memory_types[2].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        memory
+    }
+
+    #[test]
+    fn fallback_prefers_system_memory_over_the_video_bar() {
+        let memory = memory_properties();
+
+        assert_eq!(
+            fallback_memory_type(&memory, 0b111, 0),
+            Some(1),
+            "the large host heap wins over the small mappable video window"
+        );
+    }
+
+    #[test]
+    fn fallback_needs_a_type_outside_the_primary_heap() {
+        let memory = memory_properties();
+
+        assert_eq!(
+            fallback_memory_type(&memory, 0b001, 0),
+            None,
+            "another type in the heap that just failed would fail the same way"
+        );
+    }
+
+    #[test]
+    fn fallback_needs_no_host_visible_flag_for_optimal_images() {
+        // NVIDIA's Linux driver puts the system-memory types an optimal-tiled
+        // image may use in a heap with no flags at all, so requiring
+        // HOST_VISIBLE here used to leave textures with nowhere to spill.
+        let mut memory = memory_properties();
+        memory.memory_types[1].property_flags = vk::MemoryPropertyFlags::empty();
+
+        assert_eq!(
+            fallback_memory_type(&memory, 0b011, 0),
+            Some(1),
+            "a system-memory type the device can reach is enough"
+        );
+    }
 
     #[test]
     fn zeroing_copies_cover_every_texel_within_the_source() {

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::memory::BUFFER_USAGE;
+use super::memory::{BUFFER_USAGE, host_memory_fallback, note_memory_fallback};
 use super::*;
 
 /// A placement heap's memory. Every resource placed in it holds a reference,
@@ -24,18 +24,32 @@ impl Placement {
         let memory_type = gpu
             .memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or("no device-local Vulkan memory type holds both buffers and images")?;
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(size)
-            .memory_type_index(memory_type);
-        // SAFETY: a well-formed allocation on this live device.
-        let memory = unsafe { gpu.device.allocate_memory(&info, None) }
-            .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
-        Ok(Arc::new(Self {
-            gpu,
-            memory,
-            size,
-            memory_type,
-        }))
+        match allocate(gpu, size, memory_type) {
+            Ok(memory) => Ok(Arc::new(Self {
+                gpu,
+                memory,
+                size,
+                memory_type,
+            })),
+            // The guest sized this heap against a budget it thinks it has; a
+            // heap in system memory still works, just slower.
+            Err(reason) if host_memory_fallback() => {
+                let Some(fallback) = gpu.fallback_memory_type(bits, memory_type) else {
+                    return Err(reason);
+                };
+                let memory = allocate(gpu, size, fallback).map_err(|fallback| {
+                    format!("{reason}; the system-memory heap failed with {fallback}")
+                })?;
+                note_memory_fallback(size);
+                Ok(Arc::new(Self {
+                    gpu,
+                    memory,
+                    size,
+                    memory_type: fallback,
+                }))
+            }
+            Err(reason) => Err(reason),
+        }
     }
 
     /// Whether a resource with these requirements can be bound at `offset`.
@@ -72,6 +86,15 @@ impl Drop for Placement {
         // each waited for the device before letting its reference go.
         unsafe { self.gpu.device.free_memory(self.memory, None) };
     }
+}
+
+fn allocate(gpu: &Gpu, size: u64, memory_type: u32) -> Result<vk::DeviceMemory, String> {
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(memory_type);
+    // SAFETY: a well-formed allocation on this live device.
+    unsafe { gpu.device.allocate_memory(&info, None) }
+        .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))
 }
 
 impl Gpu {
@@ -136,7 +159,18 @@ impl Gpu {
         });
         // SAFETY: the buffer was just created by this device.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(*buffer) };
-        placement.admits(&requirements, offset)?;
+        if let Err(reason) = placement.admits(&requirements, offset) {
+            if !host_memory_fallback() {
+                return Err(reason);
+            }
+            // A heap the guest sized ahead of time can be full while the
+            // adapter still has room; memory of its own differs from Metal
+            // only if the guest aliased the range.
+            report_once(format!(
+                "a placement heap could not hold a buffer ({reason}); giving it memory of its own"
+            ));
+            return self.create_private_buffer(length, super::memory::Fill::Overwritten);
+        }
         // SAFETY: a fresh, unbound buffer, and a range `admits` checked.
         unsafe {
             self.device

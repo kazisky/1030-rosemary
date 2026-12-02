@@ -68,7 +68,7 @@ pub use memory::Fill;
 pub use placement::Placement;
 pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
-pub use trace::{milestone, trace, trace_once};
+pub use trace::{milestone, report_once, trace, trace_once};
 
 type DescriptorLayoutKey = (Vec<(u32, vk::DescriptorType)>, vk::ShaderStageFlags, bool);
 type DescriptorLayouts = HashMap<DescriptorLayoutKey, vk::DescriptorSetLayout>;
@@ -1105,6 +1105,9 @@ pub struct GpuBuffer {
     pub length: u64,
     /// Cut from the private heap: device memory the host cannot map.
     pub private: bool,
+    /// A private buffer which spilled into the shared host heap because
+    /// device-local memory was full.
+    pub host_fallback: bool,
     /// The placement heap memory it is bound into, instead of `allocation`.
     pub placement: Option<Arc<Placement>>,
 }
@@ -1151,6 +1154,7 @@ impl GpuBuffer {
             contents: std::ptr::null_mut(),
             length: 0,
             private: false,
+            host_fallback: false,
             placement: None,
         }
     }
