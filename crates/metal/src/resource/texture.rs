@@ -250,7 +250,7 @@ pub(crate) fn new_texture_in(
     let image = match gpu.create_image_in(&description, placed) {
         Ok(image) => image,
         Err(reason) => {
-            gpu::trace(format!("newTextureWithDescriptor: failed: {reason}"));
+            gpu::report_once(format!("newTextureWithDescriptor: failed: {reason}"));
             return std::ptr::null_mut();
         }
     };

@@ -69,6 +69,21 @@ pub fn trace_once(message: impl std::fmt::Display) {
     }
 }
 
+/// Report a failure the guest will see, once per distinct message, even
+/// without `ROSEMARY_TRACE_METAL`. A guest handed a nil resource usually stops
+/// with no reason of its own, so this is the only place the Vulkan failure is
+/// written down.
+pub fn report_once(message: impl std::fmt::Display) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let message = message.to_string();
+    let mut seen = SEEN.lock().expect("reported failures");
+    if !seen.contains(&message) {
+        eprintln!("rosemary: Metal: {message}");
+        seen.push(message);
+    }
+}
+
 /// Report one milestone the first time the runtime reaches it.
 ///
 /// A runtime which never draws and a runtime which draws nothing visible look

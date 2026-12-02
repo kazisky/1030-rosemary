@@ -185,7 +185,7 @@ pub(crate) fn new_heap(gpu: &'static Gpu, device: Id, descriptor: Id) -> Id {
         MTL_HEAP_TYPE_PLACEMENT => match gpu::Placement::new(gpu, descriptor.size) {
             Ok(placement) => Some(placement),
             Err(reason) => {
-                gpu::trace(format!("newHeapWithDescriptor: failed: {reason}"));
+                gpu::report_once(format!("newHeapWithDescriptor: failed: {reason}"));
                 return std::ptr::null_mut();
             }
         },
@@ -371,7 +371,7 @@ unsafe extern "C" fn heap_place_buffer(
     {
         Ok(inner) => inner,
         Err(reason) => {
-            gpu::trace(format!(
+            gpu::report_once(format!(
                 "newBufferWithLength:options:offset: failed: {reason}"
             ));
             return std::ptr::null_mut();
