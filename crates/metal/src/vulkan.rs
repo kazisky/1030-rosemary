@@ -258,12 +258,19 @@ fn recommended_working_set(
     budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
 ) -> u64 {
     let heaps = &memory.memory_heaps[..memory.memory_heap_count as usize];
-    let capacity = heaps
+    let device_local_capacity: u64 = heaps
         .iter()
         .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .map(|heap| heap.size)
         .sum();
-    let budget = budget.map_or(0, |budget| {
+    let total_capacity: u64 = heaps.iter().map(|heap| heap.size).sum();
+    let capacity = if device_local_capacity > 0 {
+        device_local_capacity
+    } else {
+        total_capacity
+    };
+
+    let device_local_budget = budget.map_or(0, |budget| {
         heaps
             .iter()
             .enumerate()
@@ -271,7 +278,23 @@ fn recommended_working_set(
             .map(|(index, _)| budget.heap_budget[index])
             .sum()
     });
-    if budget == 0 { capacity } else { budget }
+    let total_budget = budget.map_or(0, |budget| {
+        heaps
+            .iter()
+            .enumerate()
+            .map(|(index, _)| budget.heap_budget[index])
+            .sum()
+    });
+    let budget = if device_local_budget > 0 {
+        device_local_budget
+    } else {
+        total_budget
+    };
+
+    // Prefer stable capacity. `VK_EXT_memory_budget` reports currently
+    // available memory, which can be transiently low and cause apps like
+    // Roblox to lock themselves into a tiny graphics budget.
+    if capacity > 0 { capacity } else { budget }
 }
 
 /// Surface extensions and portability enumeration advertised by the loader.
@@ -693,14 +716,14 @@ mod tests {
     }
 
     #[test]
-    fn working_set_uses_the_device_local_budget() {
+    fn working_set_prefers_device_local_capacity_over_budget() {
         let memory = memory(8 * 1024 * 1024 * 1024);
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        budget.heap_budget[0] = 6 * 1024 * 1024 * 1024;
+        budget.heap_budget[0] = 512 * 1024 * 1024;
 
         assert_eq!(
             recommended_working_set(&memory, Some(&budget)),
-            6 * 1024 * 1024 * 1024
+            8 * 1024 * 1024 * 1024
         );
     }
 
@@ -710,6 +733,19 @@ mod tests {
 
         assert_eq!(
             recommended_working_set(&memory, None),
+            8 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn working_set_uses_total_capacity_without_device_local_heap() {
+        let mut memory = memory(8 * 1024 * 1024 * 1024);
+        memory.memory_heaps[0].flags = vk::MemoryHeapFlags::empty();
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        budget.heap_budget[0] = 512 * 1024 * 1024;
+
+        assert_eq!(
+            recommended_working_set(&memory, Some(&budget)),
             8 * 1024 * 1024 * 1024
         );
     }

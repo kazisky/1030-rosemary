@@ -228,9 +228,20 @@ pub(super) unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> bool {
     false
 }
 
+fn configured_working_set(value: u64) -> u64 {
+    if let Ok(raw) = std::env::var("ROSEMARY_METAL_RECOMMENDED_WORKING_SET_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && mb > 0
+    {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    value
+}
+
 pub(super) unsafe extern "C" fn recommended_working_set(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: an `RosemaryMTLDevice`.
-    unsafe { object::body::<Device>(receiver) }.recommended_working_set
+    let value = unsafe { object::body::<Device>(receiver) }.recommended_working_set;
+    configured_working_set(value)
 }
 
 pub(super) unsafe extern "C" fn max_buffer_length(receiver: Id, _sel: Sel) -> u64 {
