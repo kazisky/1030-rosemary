@@ -399,7 +399,9 @@ impl NativeGpuEscrow {
 pub(super) fn fits_scene_budget(held: u64, incoming: u64) -> bool {
     incoming <= SCENE_IMAGE_BUDGET && held <= SCENE_IMAGE_BUDGET - incoming
 }
-pub(super) const MAX_SCENE_IMAGES_PER_LAYER: usize = FRAMES_IN_FLIGHT;
+pub(super) fn max_scene_images_per_layer() -> usize {
+    super::frames_in_flight_limit()
+}
 
 pub(super) fn scene_image_bytes(source: PresentSource) -> u64 {
     let bytes = match source.format {
@@ -501,9 +503,13 @@ impl SceneBlender {
             sampler: sampler.take(),
             pools: Vec::new(),
             set_layout,
-            sets: vec![Vec::new(); FRAMES_IN_FLIGHT],
-            masks: (0..FRAMES_IN_FLIGHT).map(|_| Mutex::new(None)).collect(),
-            mask_charges: (0..FRAMES_IN_FLIGHT).map(|_| Mutex::new(None)).collect(),
+            sets: vec![Vec::new(); super::frames_in_flight_limit()],
+            masks: (0..super::frames_in_flight_limit())
+                .map(|_| Mutex::new(None))
+                .collect(),
+            mask_charges: (0..super::frames_in_flight_limit())
+                .map(|_| Mutex::new(None))
+                .collect(),
         };
         result.reserve_layers(INITIAL_SCENE_LAYERS)?;
         Ok(result)
@@ -520,7 +526,7 @@ impl SceneBlender {
         let extra = total - have;
         let count = u32::try_from(
             extra
-                .checked_mul(FRAMES_IN_FLIGHT)
+                .checked_mul(super::frames_in_flight_limit())
                 .ok_or("scene descriptor count overflow")?,
         )
         .map_err(|_| "scene descriptor count exceeds Vulkan u32")?;
@@ -1896,7 +1902,7 @@ impl Swapchain {
                 let layer = &self.scene_layers[index];
                 1 + layer.spare.len()
             });
-            if count >= MAX_SCENE_IMAGES_PER_LAYER {
+            if count >= max_scene_images_per_layer() {
                 return Ok(ScenePrepared::Deferred);
             }
             // Budget all retained images, the full-window accumulator, prior

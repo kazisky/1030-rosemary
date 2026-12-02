@@ -41,7 +41,12 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
         }
     });
 
-    let default_mode = USER_PRESENTATION_MODE.unwrap_or(vk::PresentModeKHR::MAILBOX);
+    let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+    let default_mode = USER_PRESENTATION_MODE.unwrap_or(if low_memory {
+        vk::PresentModeKHR::FIFO
+    } else {
+        vk::PresentModeKHR::MAILBOX
+    });
     if modes.contains(&default_mode) {
         default_mode
     } else {

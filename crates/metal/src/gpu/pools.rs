@@ -313,7 +313,7 @@ impl Gpu {
         let mut pool = self.staging_buffers.lock().expect("staging buffers");
         let mut idle = take_idle_staging(&mut pool, now);
         let held: u64 = pool.iter().map(|(buffer, _)| buffer.length).sum();
-        if held + buffer.length <= STAGING_POOL_BYTES {
+        if held + buffer.length <= staging_pool_limit() {
             pool.push((buffer, now));
         } else {
             idle.push(buffer);

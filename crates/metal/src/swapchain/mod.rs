@@ -22,8 +22,30 @@ use crate::gpu::{self, Gpu, GpuImage, ImageDescription};
 // Shared by the retained scene and CPU-store pools: their independent soft
 // limits cannot guarantee a hard aggregate when both own images for a window.
 // A retired image stays charged until its last GPU fence-held Arc is dropped.
-const WINDOW_GPU_PAYLOAD_BUDGET: u64 = 768 * 1024 * 1024;
+const DEFAULT_WINDOW_GPU_PAYLOAD_BUDGET: u64 = 768 * 1024 * 1024;
+const MIN_WINDOW_GPU_PAYLOAD_BUDGET: u64 = 128 * 1024 * 1024;
+const MAX_WINDOW_GPU_PAYLOAD_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const NATIVE_SCENE_GPU_BUDGET_EXHAUSTED: &str = "native AppKit GPU scene budget exhausted";
+
+fn window_gpu_payload_budget() -> u64 {
+    #[static_init::dynamic]
+    static BUDGET: u64 = {
+        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let default = if low_memory {
+            256u64 << 20
+        } else {
+            DEFAULT_WINDOW_GPU_PAYLOAD_BUDGET
+        };
+        std::env::var("ROSEMARY_METAL_WINDOW_GPU_BUDGET_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(|mib| {
+                (mib << 20).clamp(MIN_WINDOW_GPU_PAYLOAD_BUDGET, MAX_WINDOW_GPU_PAYLOAD_BUDGET)
+            })
+            .unwrap_or(default)
+    };
+    *BUDGET
+}
 struct WindowGpuBudget {
     held: std::sync::atomic::AtomicU64,
 }
@@ -38,7 +60,8 @@ pub(crate) struct GpuCharge {
 
 impl GpuCharge {
     pub(crate) fn reserve(window: usize, bytes: u64) -> Result<Self, String> {
-        if bytes == 0 || bytes > WINDOW_GPU_PAYLOAD_BUDGET {
+        let budget_limit = window_gpu_payload_budget();
+        if bytes == 0 || bytes > budget_limit {
             return Err("invalid or over-budget GPU payload allocation".into());
         }
         let budget = {
@@ -63,7 +86,7 @@ impl GpuCharge {
         budget
             .held
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used <= WINDOW_GPU_PAYLOAD_BUDGET - bytes).then_some(used + bytes)
+                (used <= budget_limit - bytes).then_some(used + bytes)
             })
             .map_err(|_| "per-window compositor GPU payload budget exhausted".to_owned())?;
         Ok(Self { budget, bytes })
@@ -71,7 +94,8 @@ impl GpuCharge {
 }
 
 fn window_gpu_capacity_available(window: usize, incoming: u64) -> bool {
-    if incoming > WINDOW_GPU_PAYLOAD_BUDGET {
+    let budget_limit = window_gpu_payload_budget();
+    if incoming > budget_limit {
         return false;
     }
     let registry = WINDOW_GPU_BUDGETS
@@ -81,7 +105,7 @@ fn window_gpu_capacity_available(window: usize, incoming: u64) -> bool {
         .get(&window)
         .and_then(std::sync::Weak::upgrade)
         .map_or(0, |budget| budget.held.load(Ordering::Acquire));
-    held <= WINDOW_GPU_PAYLOAD_BUDGET - incoming
+    held <= budget_limit - incoming
 }
 
 impl Drop for GpuCharge {
@@ -100,12 +124,12 @@ fn window_gpu_ledger_caps_simultaneous_sources_and_reclaims_retired_allocations(
     let inflight = Arc::clone(&owned);
     let second = GpuCharge::reserve(window, pixels * 3).unwrap();
     assert!(GpuCharge::reserve(window, pixels * 3).is_err());
-    assert!(GpuCharge::reserve(another, WINDOW_GPU_PAYLOAD_BUDGET).is_ok());
+    assert!(GpuCharge::reserve(another, window_gpu_payload_budget()).is_ok());
     drop(owned);
-    assert!(GpuCharge::reserve(window, WINDOW_GPU_PAYLOAD_BUDGET).is_err());
+    assert!(GpuCharge::reserve(window, window_gpu_payload_budget()).is_err());
     drop(inflight);
     drop(second);
-    assert!(GpuCharge::reserve(window, WINDOW_GPU_PAYLOAD_BUDGET).is_ok());
+    assert!(GpuCharge::reserve(window, window_gpu_payload_budget()).is_ok());
 }
 
 fn gpu_image_payload_bytes(width: u32, height: u32, format: vk::Format) -> u64 {
@@ -122,12 +146,36 @@ fn gpu_image_payload_bytes(width: u32, height: u32, format: vk::Format) -> u64 {
         .saturating_mul(bytes)
 }
 
+const DEFAULT_FRAMES_IN_FLIGHT: usize = 8;
+const MIN_FRAMES_IN_FLIGHT: usize = 2;
+const MAX_FRAMES_IN_FLIGHT: usize = 8;
+
+fn frames_in_flight() -> usize {
+    #[static_init::dynamic]
+    static FRAMES: usize = {
+        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let default = if low_memory {
+            3
+        } else {
+            DEFAULT_FRAMES_IN_FLIGHT
+        };
+        std::env::var("ROSEMARY_METAL_FRAMES_IN_FLIGHT")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|frames| frames.clamp(MIN_FRAMES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT))
+            .unwrap_or(default)
+    };
+    *FRAMES
+}
+
 /// How many compositor updates can be queued before one has to finish.
 ///
 /// Independent Core Animation layers are staged before a window presentation.
 /// The accumulator submissions must not reuse their command buffers while
 /// those small copies are still in the GPU queue.
-const FRAMES_IN_FLIGHT: usize = 8;
+fn frames_in_flight_limit() -> usize {
+    frames_in_flight()
+}
 // A proposed scene whose immutable sources plus one scratch per *actual*
 // isolation depth cannot fit the retained-scene budget is not made valid by
 // waiting for fences. Preserve the last complete scene until the producer
@@ -1856,7 +1904,7 @@ fn uses_layer_compositor(mode: vk::PresentModeKHR) -> bool {
 /// Bound source-copy work independently of WSI's own image count. A guest
 /// drawing multiple layers per frame should not wait for each WSI image.
 fn frame_slots(_mode: vk::PresentModeKHR) -> usize {
-    FRAMES_IN_FLIGHT
+    frames_in_flight_limit()
 }
 
 /// In immediate mode the compositor publishes promptly, while FIFO's longer
@@ -2547,7 +2595,8 @@ fn stage_tiled_native_source(
         // Pinned/committed generations form an atomic floor which waiting
         // for unrelated submission fences cannot lower. The transaction
         // wrapper may first escrow a superseded source to reduce this floor.
-        if state.atomic_transition_gpu_floor() > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(incoming)
+        if state.atomic_transition_gpu_floor()
+            > window_gpu_payload_budget().saturating_sub(incoming)
         {
             return Err("native AppKit atomic GPU transition peak exhausted".into());
         }
@@ -2878,7 +2927,7 @@ fn stage_native_scene_source_effective(
         // *committed* images cannot: they need a different atomic transition
         // strategy, not a perpetual 10-ms poll. Do not disable DMA importing.
         if state.atomic_transition_gpu_floor()
-            > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(scratch_bytes)
+            > window_gpu_payload_budget().saturating_sub(scratch_bytes)
         {
             return Err("native AppKit atomic GPU transition peak exhausted".into());
         }
@@ -4785,7 +4834,7 @@ impl Swapchain {
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(*pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(FRAMES_IN_FLIGHT as u32);
+            .command_buffer_count(frames_in_flight_limit() as u32);
         // SAFETY: the pool was just created by this device.
         let command_buffers = unsafe { gpu.device.allocate_command_buffers(&allocate) }
             .map_err(|error| format!("vkAllocateCommandBuffers failed with {error:?}"))?;
@@ -4874,7 +4923,7 @@ impl Swapchain {
             transaction_retiring_bytes: 0,
             scene_placements: Vec::new(),
             scene_blender: None,
-            group_targets: (0..FRAMES_IN_FLIGHT).map(|_| Vec::new()).collect(),
+            group_targets: (0..frames_in_flight_limit()).map(|_| Vec::new()).collect(),
             scene_tile_edge: 0,
             #[cfg(test)]
             last_scene_repaint_pixels: std::sync::atomic::AtomicU64::new(0),

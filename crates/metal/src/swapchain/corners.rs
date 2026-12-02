@@ -17,7 +17,7 @@ use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv;
 
-use super::FRAMES_IN_FLIGHT;
+use super::frames_in_flight_limit;
 use crate::gpu::{self, Gpu, GpuImage, ImageDescription};
 
 /// The format of the composite and the output while the pass runs: storage
@@ -127,9 +127,9 @@ impl Corners {
 
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(2 * FRAMES_IN_FLIGHT as u32)];
+            .descriptor_count(2 * frames_in_flight_limit() as u32)];
         let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(FRAMES_IN_FLIGHT as u32)
+            .max_sets(frames_in_flight_limit() as u32)
             .pool_sizes(&sizes);
         // SAFETY: a well-formed create info on this live device.
         let pool = unsafe { device.create_descriptor_pool(&info, None) }
@@ -138,7 +138,7 @@ impl Corners {
             // SAFETY: a pool of this device's; its sets go with it.
             unsafe { device.destroy_descriptor_pool(pool, None) };
         });
-        let layouts = [set_layout; FRAMES_IN_FLIGHT];
+        let layouts = vec![set_layout; frames_in_flight_limit()];
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(*pool)
             .set_layouts(&layouts);

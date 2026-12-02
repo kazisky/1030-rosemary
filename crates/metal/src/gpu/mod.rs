@@ -322,11 +322,14 @@ struct ContextBudget {
 
 impl ContextBudget {
     fn new() -> Self {
+        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let default_limit = if low_memory { 32 } else { 64 };
         let limit = std::env::var("ROSEMARY_METAL_MAX_COMMAND_BUFFERS")
             .ok()
             .and_then(|value| value.parse().ok())
             .filter(|limit| *limit > 0)
-            .unwrap_or(64);
+            .unwrap_or(default_limit)
+            .clamp(8, 256);
         Self {
             used: Mutex::new(0),
             available: std::sync::Condvar::new(),
@@ -357,9 +360,25 @@ const RECYCLED: usize = 32;
 /// copy to four kilobytes, so a chunk holds a frame's worth of them.
 pub const UPLOAD_CHUNK: u64 = 256 << 10;
 
+fn staging_pool_bytes() -> u64 {
+    #[static_init::dynamic]
+    static BYTES: u64 = {
+        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let default = if low_memory { 16u64 << 20 } else { 64u64 << 20 };
+        std::env::var("ROSEMARY_METAL_STAGING_POOL_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(|mib| (mib << 20).clamp(4 << 20, 256 << 20))
+            .unwrap_or(default)
+    };
+    *BYTES
+}
+
 /// The most staging memory a device keeps for reuse between transfers too
 /// large for an upload chunk.
-const STAGING_POOL_BYTES: u64 = 64 << 20;
+fn staging_pool_limit() -> u64 {
+    staging_pool_bytes()
+}
 
 /// The size of the zero-filled buffer textures that cannot be cleared are
 /// copied from, a band at a time.

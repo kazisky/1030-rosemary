@@ -407,7 +407,7 @@ fn all_present_modes_compose_layers_before_wsi() {
         vk::PresentModeKHR::IMMEDIATE,
     ] {
         assert!(uses_layer_compositor(mode));
-        assert_eq!(frame_slots(mode), FRAMES_IN_FLIGHT);
+        assert_eq!(frame_slots(mode), crate::swapchain::frames_in_flight());
     }
 }
 
@@ -1601,7 +1601,8 @@ fn single_opaque_layer_uses_one_wsi_copy_then_snapshots_on_second_layer() {
     state.layers.push(8);
     // Reuse every WSI image, acquisition semaphore and presentation fence
     // repeatedly; the first few images alone do not exercise retirement.
-    for _ in 0..(FRAMES_IN_FLIGHT * 3 + 2) {
+    let frames_in_flight = crate::swapchain::frames_in_flight();
+    for _ in 0..(frames_in_flight * 3 + 2) {
         state.queue_direct(
             8,
             &frame,
@@ -2415,7 +2416,8 @@ fn retained_backing_source_uses_direct_wsi_and_releases_after_gpu_copy() {
     let lease = BackingImageLease::new(gpu, image);
     state.layers.push(window as usize);
     assert!(fast_direct_layer(state.present_mode, 1, &frame, None, true));
-    for _ in 0..FRAMES_IN_FLIGHT * 2 {
+    let frames_in_flight = crate::swapchain::frames_in_flight();
+    for _ in 0..frames_in_flight * 2 {
         state.queue_direct(
             8,
             &frame,
@@ -3446,7 +3448,8 @@ fn long_lived_large_group_reuses_completed_scratch(
     let before = state.frame;
     let mut samples = Vec::<f64>::new();
     let mut overlapping_slots = 0;
-    for iteration in 0..(FRAMES_IN_FLIGHT * 3 + 3) {
+    let frames_in_flight = crate::swapchain::frames_in_flight();
+    for iteration in 0..(frames_in_flight * 3 + 3) {
         let opacity = if iteration % 2 == 0 { 0.5 } else { 0.6 };
         placement.opacity_groups[depth - 1].opacity = opacity;
         state.synchronize_scene(window as usize, &live(&placement));
@@ -3485,7 +3488,7 @@ fn long_lived_large_group_reuses_completed_scratch(
             "scene images exceeded committed 512 MiB budget"
         );
     }
-    assert!(state.frame >= before + (FRAMES_IN_FLIGHT * 3 + 3));
+    assert!(state.frame >= before + (frames_in_flight * 3 + 3));
     if !idle_each {
         println!("overlapping unretired Vulkan frame slots at peak: {overlapping_slots}");
         state.idle();
@@ -6451,7 +6454,7 @@ fn tiled_native_physical_pressure_sheds_optional_flat_cpu_base() {
     let held = ledger.held.load(Ordering::Acquire);
     let free = incoming / 2;
     let temporary_pressure =
-        GpuCharge::reserve(window as usize, WINDOW_GPU_PAYLOAD_BUDGET - held - free).unwrap();
+        GpuCharge::reserve(window as usize, window_gpu_payload_budget() - held - free).unwrap();
     assert!(!window_gpu_capacity_available(window as usize, incoming));
     assert_eq!(state.native_cpu_bases.len(), 1);
     assert_eq!(stage_native_scene_source(&mut state, &tiled), Ok(true));
@@ -6529,7 +6532,7 @@ fn tiled_native_external_physical_pressure_defers_then_recovers() {
         .load(Ordering::Acquire);
     let pressure = GpuCharge::reserve(
         window as usize,
-        WINDOW_GPU_PAYLOAD_BUDGET - held - incoming / 2,
+        window_gpu_payload_budget() - held - incoming / 2,
     )
     .unwrap();
     assert_eq!(stage_native_scene_source(&mut state, &source), Ok(false));
@@ -6727,7 +6730,7 @@ fn tiled_native_staging_escrows_retired_gpu_image_when_upload_buffer_is_pressure
     let held = state.scene_gpu_bytes();
     let free = image_bytes + image_bytes / 2;
     let blocker =
-        GpuCharge::reserve(window as usize, WINDOW_GPU_PAYLOAD_BUDGET - held - free).unwrap();
+        GpuCharge::reserve(window as usize, window_gpu_payload_budget() - held - free).unwrap();
     assert!(window_gpu_capacity_available(window as usize, image_bytes));
     assert!(!window_gpu_capacity_available(
         window as usize,
@@ -8541,9 +8544,12 @@ fn six_k_mixed_cpu_and_translucent_gbm_dma_preserves_native_background() {
         .unwrap();
     let held = existing.held.load(Ordering::Acquire);
     let headroom = 10 * 1024 * 1024u64;
-    assert!(WINDOW_GPU_PAYLOAD_BUDGET > held + headroom);
-    let pressure =
-        GpuCharge::reserve(window as usize, WINDOW_GPU_PAYLOAD_BUDGET - held - headroom).unwrap();
+    assert!(window_gpu_payload_budget() > held + headroom);
+    let pressure = GpuCharge::reserve(
+        window as usize,
+        window_gpu_payload_budget() - held - headroom,
+    )
+    .unwrap();
     assert!(!window_gpu_capacity_available(
         window as usize,
         3 * u64::from(last.frame.width) * u64::from(last.frame.height) * 4
@@ -10765,7 +10771,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
         state.budgeted_scene_bytes(),
         incoming
     ));
-    assert!(state.atomic_transition_gpu_floor() + incoming > WINDOW_GPU_PAYLOAD_BUDGET);
+    assert!(state.atomic_transition_gpu_floor() + incoming > window_gpu_payload_budget());
     assert!(!window_gpu_capacity_available(window as usize, incoming));
     let pending = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -10831,7 +10837,7 @@ fn temporary_window_gpu_budget_pressure_defers_native_without_hard_refusal() {
     let bytes = 48u32 * 44 * 4;
     let pressured = GpuCharge::reserve(
         window as usize,
-        WINDOW_GPU_PAYLOAD_BUDGET - u64::from(bytes),
+        window_gpu_payload_budget() - u64::from(bytes),
     )
     .unwrap();
     let view = appkit::view::Frame {
@@ -12921,7 +12927,7 @@ fn retained_scene_sources_rotate_and_defer_when_all_generations_are_busy() {
         Ok(Some(true))
     );
     let mut retained = Vec::new();
-    for index in 0..super::scene::MAX_SCENE_IMAGES_PER_LAYER {
+    for index in 0..super::scene::max_scene_images_per_layer() {
         let source = state
             .scene_layers
             .iter()
@@ -12932,7 +12938,7 @@ fn retained_scene_sources_rotate_and_defer_when_all_generations_are_busy() {
         let next = state
             .stage_composite_layer(1, &whole, &background, None, &mut SourceOwner(None), false)
             .expect("scene source rotation");
-        if index + 1 == super::scene::MAX_SCENE_IMAGES_PER_LAYER {
+        if index + 1 == super::scene::max_scene_images_per_layer() {
             assert_eq!(
                 next, None,
                 "pool must defer rather than overwrite an in-flight scene source"

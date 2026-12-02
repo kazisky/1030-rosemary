@@ -3,10 +3,35 @@ use std::sync::Mutex;
 use ash::{Device, vk};
 use static_init::dynamic;
 
-/// The block size. Large enough that a streaming burst is a handful of
+/// The default block size. Large enough that a streaming burst is a handful of
 /// allocations, small enough that a program which uses one buffer does not
 /// reserve a hundred megabytes for it.
-const BLOCK: u64 = 64 << 20;
+const DEFAULT_BLOCK: u64 = 64 << 20;
+const MIN_BLOCK: u64 = 1 << 20;
+const MAX_BLOCK: u64 = 256 << 20;
+
+/// `ROSEMARY_METAL_HEAP_BLOCK_MB` sets the buffer/image heap block size in MiB.
+/// Smaller blocks reduce VRAM waste on low-memory GPUs at the cost of more
+/// allocations.
+#[inline(always)]
+fn block_size() -> u64 {
+    #[dynamic]
+    static SIZE: u64 = {
+        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let default = if low_memory {
+            16u64 << 20
+        } else {
+            DEFAULT_BLOCK
+        };
+        std::env::var("ROSEMARY_METAL_HEAP_BLOCK_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(|mib| (mib << 20).clamp(MIN_BLOCK, MAX_BLOCK))
+            .unwrap_or(default)
+    };
+
+    *SIZE
+}
 
 /// TEMPORARY: `ROSEMARY_METAL_NOSUBALLOC=1` gives every allocation a block of
 /// its own, so a fault caused by two buffers sharing memory can be told from
@@ -96,7 +121,8 @@ impl Heap {
         let alignment = alignment.max(1);
         let size = size.max(1).next_multiple_of(alignment);
         let mut state = self.state.lock().expect("buffer heap");
-        if size <= BLOCK
+        let block_size = block_size();
+        if size <= block_size
             && !dedicate_everything()
             && let Some(allocation) = state.carve(size, alignment)
         {
@@ -104,13 +130,13 @@ impl Heap {
         }
         let capacity = match dedicate_everything() {
             true => size,
-            false => size.max(BLOCK),
+            false => size.max(block_size),
         };
         let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
             self.block(device, capacity)
         })?;
         let index = state.place(block);
-        if size > BLOCK || dedicate_everything() {
+        if size > block_size || dedicate_everything() {
             // Its own block, freed when it is: nothing else is cut from it.
             state.dedicated.push(index);
             let block = &mut state.blocks[index];
