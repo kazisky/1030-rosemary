@@ -569,12 +569,20 @@ unsafe extern "C" fn device_registry_id(receiver: Id, _sel: Sel) -> u64 {
 }
 unsafe extern "C" fn device_working_set(receiver: Id, _sel: Sel) -> u64 {
     let _pool = HostPool::new();
-    unsafe {
+    let value = unsafe {
         host_send_u64(
             object::body::<NativeDevice>(receiver).host,
             sel(c"recommendedMaxWorkingSetSize"),
         )
+    };
+    if let Ok(raw) = std::env::var("ROSEMARY_METAL_RECOMMENDED_WORKING_SET_MB") {
+        if let Ok(mb) = raw.trim().parse::<u64>() {
+            if mb > 0 {
+                return mb.saturating_mul(1024 * 1024);
+            }
+        }
     }
+    value
 }
 unsafe extern "C" fn device_max_buffer_length(receiver: Id, _sel: Sel) -> u64 {
     let _pool = HostPool::new();
