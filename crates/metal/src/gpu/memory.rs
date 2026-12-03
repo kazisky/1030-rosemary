@@ -50,6 +50,20 @@ fn budget_is_short(available: u64, used: u64, bytes: u64) -> bool {
     available - used < bytes.saturating_add(reserve)
 }
 
+/// Whether an image is a good candidate to pre-spill when the budget says the
+/// device-local heap is short: a texture that is only sampled, never an
+/// attachment or storage image. An attachment is written every frame, so a
+/// system-memory pass costs PCIe bandwidth per pixel; one of those spills only
+/// after its allocation has actually failed, where the alternative is worse.
+fn image_spill_preferred(usage: vk::ImageUsageFlags) -> bool {
+    usage.contains(vk::ImageUsageFlags::SAMPLED)
+        && !usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::STORAGE,
+        )
+}
+
 /// Whether allocations may spill into host memory when device-local memory is
 /// exhausted. Enabled by the low-memory profile, and settable on its own.
 pub(super) fn host_memory_fallback() -> bool {
@@ -703,15 +717,17 @@ impl Gpu {
         image: vk::Image,
         requirements: &vk::MemoryRequirements,
         dedicated: bool,
+        usage: vk::ImageUsageFlags,
     ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
         let memory_type = self
             .private_memory_type(requirements.memory_type_bits)
             .ok_or("no Vulkan memory type admits the texture")?;
-        // The same budget hint as a private buffer: a large texture which the
-        // budget says will not fit goes straight to system memory. A failed
-        // bind here falls through to device-local, since the hint can be
-        // stale.
+        // The same budget hint as a private buffer, but only for a sampled
+        // texture: an attachment is the one resource whose spill is felt in
+        // every frame. A failed pre-spill falls through to device-local,
+        // since the hint can be stale.
         if host_memory_fallback()
+            && image_spill_preferred(usage)
             && self.device_memory_under_pressure(memory_type, requirements.size)
             && let Some(fallback) =
                 self.fallback_memory_type(requirements.memory_type_bits, memory_type)
@@ -988,7 +1004,7 @@ impl Gpu {
         });
         let (requirements, dedicated) = self.image_memory_requirements(*image);
         let bind_unplaced = || {
-            let memory = self.bind_private_image(*image, &requirements, dedicated)?;
+            let memory = self.bind_private_image(*image, &requirements, dedicated, usage)?;
             let memory = Guard::new(memory, |(memory, heap)| {
                 if let Some(memory) = memory {
                     // SAFETY: memory of this device's, bound to nothing
@@ -1777,6 +1793,20 @@ mod tests {
             Some(1),
             "a system-memory type the device can reach is enough"
         );
+    }
+
+    #[test]
+    fn a_sampled_texture_prefers_to_spill_but_an_attachment_does_not() {
+        use vk::ImageUsageFlags as Usage;
+        assert!(image_spill_preferred(Usage::SAMPLED | Usage::TRANSFER_SRC));
+        assert!(!image_spill_preferred(
+            Usage::SAMPLED | Usage::COLOR_ATTACHMENT
+        ));
+        assert!(!image_spill_preferred(
+            Usage::SAMPLED | Usage::DEPTH_STENCIL_ATTACHMENT
+        ));
+        assert!(!image_spill_preferred(Usage::SAMPLED | Usage::STORAGE));
+        assert!(!image_spill_preferred(Usage::TRANSFER_DST));
     }
 
     #[test]
