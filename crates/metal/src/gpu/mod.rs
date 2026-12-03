@@ -263,6 +263,9 @@ pub struct Gpu {
     /// Larger host-visible buffers for texture uploads and readbacks.
     /// Each with when it was handed back, so idle ones can be freed.
     staging_buffers: Mutex<Vec<(GpuBuffer, std::time::Instant)>>,
+    /// Retired host-visible buffers, by the size class their Vulkan buffer
+    /// was made at, for the next request no larger than that class.
+    buffer_pool: Mutex<Vec<GpuBuffer>>,
     /// When the pools above are next checked for idle buffers.
     staging_trim_due: Mutex<std::time::Instant>,
     /// `VK_KHR_push_descriptor`, where advertised, and the descriptor limit
@@ -1095,6 +1098,7 @@ impl Gpu {
             descriptor_pools: Mutex::new(Vec::new()),
             upload_chunks: Mutex::new(Vec::new()),
             staging_buffers: Mutex::new(Vec::new()),
+            buffer_pool: Mutex::new(Vec::new()),
             staging_trim_due: Mutex::new(std::time::Instant::now()),
             push_descriptor_api,
             max_push_descriptors,
@@ -1156,7 +1160,11 @@ pub struct GpuBuffer {
     pub buffer: vk::Buffer,
     pub allocation: Allocation,
     pub contents: *mut u8,
+    /// The length Metal reports, `MTLBuffer.length`.
     pub length: u64,
+    /// The size the Vulkan buffer was made with. A pooled buffer is made at
+    /// its size class, so it may be larger than `length`.
+    pub capacity: u64,
     /// Cut from the private heap: device memory the host cannot map.
     pub private: bool,
     /// A private buffer which spilled into the shared host heap because
@@ -1207,6 +1215,7 @@ impl GpuBuffer {
             allocation: Allocation::none(),
             contents: std::ptr::null_mut(),
             length: 0,
+            capacity: 0,
             private: false,
             host_fallback: false,
             placement: None,

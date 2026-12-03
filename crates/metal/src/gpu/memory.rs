@@ -142,16 +142,103 @@ fn retry_after_reclaim<T>(
     }
 }
 
+/// A recycled buffer is at most this large; a bigger one is destroyed rather
+/// than held for a request that may never come.
+const BUFFER_POOL_MAX: u64 = 1 << 20;
+/// Buffers smaller than this share the smallest class, so a 16-byte buffer
+/// does not make a 16-byte Vulkan buffer.
+const BUFFER_POOL_MIN: u64 = 4 << 10;
+/// How many retired buffers are kept. Under the low-memory profile the pool
+/// is small enough to give back on pressure.
+const BUFFER_POOL_LIMIT: usize = 64;
+const BUFFER_POOL_LIMIT_LOW: usize = 16;
+
+/// The size class a shared buffer is made at, or `None` where it is too large
+/// to pool and is made at its exact length.
+fn buffer_pool_class(length: u64) -> Option<u64> {
+    (length <= BUFFER_POOL_MAX).then(|| {
+        length
+            .max(BUFFER_POOL_MIN)
+            .next_power_of_two()
+            .min(BUFFER_POOL_MAX)
+    })
+}
+
+fn buffer_pool_limit() -> usize {
+    match low_memory() {
+        true => BUFFER_POOL_LIMIT_LOW,
+        false => BUFFER_POOL_LIMIT,
+    }
+}
+
 impl Gpu {
     /// Try `attempt`; if it fails, give back idle memory and try once more.
     fn with_reclaim<T>(&self, attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
         retry_after_reclaim(attempt, || self.reclaim_device_memory())
     }
 
+    /// Take a retired shared buffer of `length`'s size class, if one is
+    /// pooled. The returned buffer reports `length`, and its contents are
+    /// zeroed when the caller asked for that as a fresh one's would be.
+    pub(super) fn acquire_buffer(&self, length: u64, zeroed: bool) -> Option<GpuBuffer> {
+        let class = buffer_pool_class(length)?;
+        let mut pool = self.buffer_pool.lock().expect("buffer pool");
+        let index = pool.iter().position(|buffer| buffer.capacity == class)?;
+        let mut buffer = pool.swap_remove(index);
+        buffer.length = length;
+        if zeroed && !buffer.contents.is_null() {
+            // SAFETY: the mapping covers the whole class, and `length` is
+            // inside it. The buffer is retired, so nothing else reads it.
+            crate::stats::timed(crate::stats::Counter::BufferZeroMicros, || unsafe {
+                std::ptr::write_bytes(buffer.contents, 0, length as usize)
+            });
+        }
+        crate::stats::count(crate::stats::Counter::BuffersReused);
+        Some(buffer)
+    }
+
+    /// Keep a retired shared buffer for a later request of its size class.
+    /// Returns it back when it cannot be pooled.
+    fn recycle_buffer(&self, mut buffer: GpuBuffer) -> Result<(), GpuBuffer> {
+        if buffer.private || buffer.host_fallback || buffer.placement.is_some() {
+            return Err(buffer);
+        }
+        let class = match buffer_pool_class(buffer.capacity) {
+            Some(class) if class == buffer.capacity => class,
+            _ => return Err(buffer),
+        };
+        let mut pool = self.buffer_pool.lock().expect("buffer pool");
+        if pool.len() >= buffer_pool_limit() {
+            return Err(buffer);
+        }
+        // A pooled buffer is stored at its class capacity; a later request
+        // may be shorter and sets its own length.
+        buffer.length = class;
+        pool.push(buffer);
+        Ok(())
+    }
+
+    /// Give back every pooled buffer. The caller must be reclaiming, since a
+    /// steady program is better served by reusing them.
+    fn trim_buffer_pool(&self) -> u64 {
+        let buffers = {
+            let mut pool = self.buffer_pool.lock().expect("buffer pool");
+            std::mem::take(&mut *pool)
+        };
+        let mut bytes = 0;
+        for buffer in buffers {
+            bytes += buffer.capacity;
+            self.destroy_buffer_now(buffer);
+        }
+        bytes
+    }
+
     /// Release every block and pooled buffer no resource is using. Returns
     /// the bytes given back, which is zero when nothing was idle.
     pub(super) fn reclaim_device_memory(&self) -> u64 {
-        let mut bytes = 0;
+        // Retired buffers first: their ranges must be free before a heap can
+        // give an empty block back.
+        let mut bytes = self.trim_buffer_pool();
         for heap in [self.buffers.get(), self.private_buffers.get()]
             .into_iter()
             .flatten()
@@ -274,6 +361,9 @@ impl Gpu {
         zeroed: bool,
         private: bool,
     ) -> Result<GpuBuffer, String> {
+        if !private && let Some(buffer) = self.acquire_buffer(length, zeroed) {
+            return Ok(buffer);
+        }
         self.with_reclaim(|| self.create_buffer_once(length, zeroed, private))
     }
 
@@ -283,8 +373,15 @@ impl Gpu {
         zeroed: bool,
         private: bool,
     ) -> Result<GpuBuffer, String> {
+        // A shared buffer is made at its size class, so it can be pooled and
+        // reused for a later request no larger than the class. A private one
+        // is never pooled and keeps its exact size.
+        let capacity = match private {
+            true => length.max(4),
+            false => buffer_pool_class(length).unwrap_or(length.max(4)),
+        };
         let info = vk::BufferCreateInfo::default()
-            .size(length.max(4))
+            .size(capacity)
             .usage(BUFFER_USAGE)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a well-formed create info on this live device.
@@ -376,6 +473,7 @@ impl Gpu {
                 false => allocation.contents,
             },
             length,
+            capacity,
             private,
             host_fallback,
             placement: None,
@@ -457,7 +555,9 @@ impl Gpu {
             },
             false => buffer,
         };
-        self.destroy_buffer_now(buffer);
+        if let Err(buffer) = self.recycle_buffer(buffer) {
+            self.destroy_buffer_now(buffer);
+        }
     }
 
     pub(super) fn destroy_buffer_now(&self, buffer: GpuBuffer) {
@@ -1677,6 +1777,15 @@ mod tests {
             Some(1),
             "a system-memory type the device can reach is enough"
         );
+    }
+
+    #[test]
+    fn a_shared_buffer_is_pooled_at_a_power_of_two_class() {
+        assert_eq!(buffer_pool_class(1), Some(4 << 10));
+        assert_eq!(buffer_pool_class(4 << 10), Some(4 << 10));
+        assert_eq!(buffer_pool_class((4 << 10) + 1), Some(8 << 10));
+        assert_eq!(buffer_pool_class(1 << 20), Some(1 << 20));
+        assert_eq!(buffer_pool_class((1 << 20) + 1), None);
     }
 
     #[test]

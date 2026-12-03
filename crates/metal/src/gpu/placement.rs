@@ -201,6 +201,7 @@ impl Gpu {
         Ok(GpuBuffer {
             buffer: buffer.take(),
             length,
+            capacity: length,
             private: true,
             placement: Some(placement),
             ..GpuBuffer::none()
