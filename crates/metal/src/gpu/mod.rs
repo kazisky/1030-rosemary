@@ -19,7 +19,7 @@ use std::sync::{
 use ash::{Device, Entry, Instance, vk};
 use static_init::dynamic;
 
-use crate::heap::{Allocation, Heap};
+use crate::heap::{Allocation, BlockSizing, Heap, Usage};
 
 pub(crate) use format::sample_count;
 pub use format::{

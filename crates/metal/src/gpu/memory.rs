@@ -216,6 +216,13 @@ impl Gpu {
         })
     }
 
+    /// The capacity of the heap a memory type belongs to, which sizes a
+    /// shared heap's default block.
+    fn heap_capacity(&self, memory_type: u32) -> u64 {
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        self.memory.memory_heaps[heap].size
+    }
+
     /// Device-local memory the host cannot see where there is some, which on
     /// a discrete adapter is video memory rather than the small mappable
     /// window into it; otherwise any device-local type, otherwise any.
@@ -467,30 +474,47 @@ impl Gpu {
         drop(buffer.placement);
     }
 
-    /// What the buffer heaps hold, for `ROSEMARY_METAL_STATS`: blocks, their
-    /// size and the free part of it, or `None` while both are empty. Held
-    /// minus free is what live buffers occupy, so a heap that grows while
-    /// little of it is free is a guest holding buffers, and one that grows
-    /// while much is free is fragmentation.
+    /// What the buffer and image heaps hold, for `ROSEMARY_METAL_STATS`:
+    /// blocks, their size, the free part of it, the largest free range, and
+    /// how often a large request could not use the free space, or `None`
+    /// while every heap is empty. Held minus free is what live resources
+    /// occupy, so a heap that grows while little of it is free is a guest
+    /// holding resources, and one that grows while much is free is
+    /// fragmentation.
     pub fn heap_report(&self) -> Option<String> {
-        let shared = self.buffers.get().map_or((0, 0, 0), Heap::usage);
-        let private = self.private_buffers.get().map_or((0, 0, 0), Heap::usage);
+        let shared = self.buffers.get().map_or(Usage::default(), Heap::usage);
+        let private = self
+            .private_buffers
+            .get()
+            .map_or(Usage::default(), Heap::usage);
         let images = self
             .private_images
             .iter()
             .filter_map(OnceLock::get)
             .map(Heap::usage)
-            .fold((0, 0, 0), |sum, usage| {
-                (sum.0 + usage.0, sum.1 + usage.1, sum.2 + usage.2)
+            .fold(Usage::default(), |mut sum, usage| {
+                sum.blocks += usage.blocks;
+                sum.bytes += usage.bytes;
+                sum.free += usage.free;
+                sum.largest_free = sum.largest_free.max(usage.largest_free);
+                sum.failed_large_requests += usage.failed_large_requests;
+                sum
             });
         let imported = self
             .host_imported
             .load(std::sync::atomic::Ordering::Relaxed);
-        if shared.0 + private.0 + images.0 == 0 && imported == 0 {
+        if shared.blocks + private.blocks + images.blocks == 0 && imported == 0 {
             return None;
         }
-        let usage = |(blocks, bytes, free): (usize, u64, u64)| {
-            format!("{blocks}/{}MiB/{}MiB", bytes >> 20, free >> 20)
+        let usage = |usage: Usage| {
+            format!(
+                "{}/{}MiB/{}MiB/{}MiB/{}",
+                usage.blocks,
+                usage.bytes >> 20,
+                usage.free >> 20,
+                usage.largest_free >> 20,
+                usage.failed_large_requests,
+            )
         };
         let vram = self.memory_budget().map(|budget| {
             let mut used = 0;
@@ -512,7 +536,7 @@ impl Gpu {
             )
         });
         Some(format!(
-            "shared_heap(blocks/held/free)={} private_heap={} image_heap={} host_imported={}MiB{}",
+            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB{}",
             usage(shared),
             usage(private),
             usage(images),
@@ -535,7 +559,9 @@ impl Gpu {
             .memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
             .or_else(|| self.memory_type(bits, host))
             .ok_or("no Vulkan memory type is host visible and coherent")?;
-        Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
+        Ok(self
+            .buffers
+            .get_or_init(|| Heap::new(index, true, self.heap_capacity(index), BlockSizing::Shared)))
     }
 
     /// The heap private buffers are cut from, of `private_memory_type`.
@@ -547,7 +573,9 @@ impl Gpu {
         let index = self
             .private_memory_type(bits)
             .ok_or("no Vulkan memory type admits a private buffer")?;
-        Ok(self.private_buffers.get_or_init(|| Heap::new(index, false)))
+        Ok(self.private_buffers.get_or_init(|| {
+            Heap::new(index, false, self.heap_capacity(index), BlockSizing::Shared)
+        }))
     }
 
     /// What `image` needs, and whether the driver prefers or requires it to
@@ -622,7 +650,14 @@ impl Gpu {
         memory_type: u32,
     ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
         let heap = &self.private_images[memory_type as usize];
-        let heap = heap.get_or_init(|| Heap::new(memory_type, false));
+        let heap = heap.get_or_init(|| {
+            Heap::new(
+                memory_type,
+                false,
+                self.heap_capacity(memory_type),
+                BlockSizing::Images,
+            )
+        });
         // A heap which cannot allocate another block may still leave room
         // for an allocation of exactly this image's size.
         let pooled = match dedicated {

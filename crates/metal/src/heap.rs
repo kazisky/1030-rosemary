@@ -3,34 +3,70 @@ use std::sync::Mutex;
 use ash::{Device, vk};
 use static_init::dynamic;
 
-/// The default block size. Large enough that a streaming burst is a handful of
-/// allocations, small enough that a program which uses one buffer does not
-/// reserve a hundred megabytes for it.
-const DEFAULT_BLOCK: u64 = 64 << 20;
+/// Bounds for `ROSEMARY_METAL_HEAP_BLOCK_MB`, which overrides the computed
+/// block size.
 const MIN_BLOCK: u64 = 1 << 20;
 const MAX_BLOCK: u64 = 256 << 20;
+
+/// A heap's block is a fraction of its capacity, so a 2 GiB card does not get
+/// the same 64 MiB block as a 24 GiB one. The low-memory profile halves the
+/// ceiling: small blocks bound how much a single allocation can waste.
+const MIN_SCALED_BLOCK: u64 = 4 << 20;
+const MAX_SCALED_BLOCK: u64 = 64 << 20;
+const LOW_MEMORY_BLOCK: u64 = 16 << 20;
+
+/// Image blocks are rounded up to one of these, so a 2 MiB texture does not
+/// take a 16 MiB block with a remainder no 16 MiB request can use.
+const IMAGE_BLOCK_CLASSES: [u64; 4] = [1 << 20, 4 << 20, 16 << 20, 64 << 20];
+
+/// Requests at least this large which do not fit a heap's free ranges are
+/// counted as fragmentation, provided their size is available in total.
+const FRAGMENTATION_REQUEST: u64 = 1 << 20;
+
+/// Whether a heap carves mixed small allocations from one default block, or
+/// rounds each large request up to a block size class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockSizing {
+    /// Buffers of every size from one block, whose size scales with the heap.
+    Shared,
+    /// Textures from blocks of the request's size class.
+    Images,
+}
 
 /// `ROSEMARY_METAL_HEAP_BLOCK_MB` sets the buffer/image heap block size in MiB.
 /// Smaller blocks reduce VRAM waste on low-memory GPUs at the cost of more
 /// allocations.
 #[inline(always)]
-fn block_size() -> u64 {
+fn block_override() -> Option<u64> {
     #[dynamic]
-    static SIZE: u64 = {
-        let low_memory = crate::gpu::low_memory();
-        let default = if low_memory {
-            16u64 << 20
-        } else {
-            DEFAULT_BLOCK
-        };
-        std::env::var("ROSEMARY_METAL_HEAP_BLOCK_MB")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(|mib| (mib << 20).clamp(MIN_BLOCK, MAX_BLOCK))
-            .unwrap_or(default)
-    };
+    static SIZE: Option<u64> = std::env::var("ROSEMARY_METAL_HEAP_BLOCK_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|mib| (mib << 20).clamp(MIN_BLOCK, MAX_BLOCK));
 
     *SIZE
+}
+
+/// The block a heap's first allocation makes when nothing overrides it.
+fn scaled_block(capacity: u64, low_memory: bool) -> u64 {
+    let scaled = (capacity / 64).clamp(MIN_SCALED_BLOCK, MAX_SCALED_BLOCK);
+    match low_memory {
+        true => scaled.min(LOW_MEMORY_BLOCK),
+        false => scaled,
+    }
+}
+
+fn default_block(capacity: u64) -> u64 {
+    block_override().unwrap_or_else(|| scaled_block(capacity, crate::gpu::low_memory()))
+}
+
+/// The smallest image block class which can hold `size`, or `None` when the
+/// request is larger than every class and needs a block of its own.
+fn image_block_class(size: u64) -> Option<u64> {
+    IMAGE_BLOCK_CLASSES
+        .iter()
+        .copied()
+        .find(|class| *class >= size)
 }
 
 /// TEMPORARY: `ROSEMARY_METAL_NOSUBALLOC=1` gives every allocation a block of
@@ -91,6 +127,21 @@ struct State {
     /// Blocks a large allocation owns outright, by the index it was given.
     dedicated: Vec<usize>,
     generations: u64,
+    /// Large requests which did not fit a free range although the heap had
+    /// the bytes, which is the signature of fragmentation rather than of a
+    /// full card.
+    failed_large_requests: u64,
+}
+
+/// What a heap holds: block count, bytes, free bytes, the largest single free
+/// range, and how often a large request found only fragmented space.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    pub blocks: usize,
+    pub bytes: u64,
+    pub free: u64,
+    pub largest_free: u64,
+    pub failed_large_requests: u64,
 }
 
 /// One memory type's blocks.
@@ -99,14 +150,19 @@ pub struct Heap {
     /// Whether blocks are mapped. A private heap's are not: its memory type
     /// need not be host visible, and nothing on the host touches it.
     mapped: bool,
+    /// The memory heap's capacity, which scales a shared heap's default block.
+    capacity: u64,
+    sizing: BlockSizing,
     state: Mutex<State>,
 }
 
 impl Heap {
-    pub fn new(memory_type: u32, mapped: bool) -> Self {
+    pub fn new(memory_type: u32, mapped: bool, capacity: u64, sizing: BlockSizing) -> Self {
         Self {
             memory_type,
             mapped,
+            capacity,
+            sizing,
             state: Mutex::new(State::default()),
         }
     }
@@ -121,22 +177,33 @@ impl Heap {
         let alignment = alignment.max(1);
         let size = size.max(1).next_multiple_of(alignment);
         let mut state = self.state.lock().expect("buffer heap");
-        let block_size = block_size();
-        if size <= block_size
-            && !dedicate_everything()
+        if !dedicate_everything()
             && let Some(allocation) = state.carve(size, alignment)
         {
             return Ok(allocation);
         }
-        let capacity = match dedicate_everything() {
-            true => size,
-            false => size.max(block_size),
+        let own_block = dedicate_everything();
+        let (capacity, own_block) = match own_block {
+            true => (size, true),
+            false => match self.sizing {
+                BlockSizing::Shared => {
+                    let block = default_block(self.capacity);
+                    match size > block {
+                        true => (size, true),
+                        false => (block, false),
+                    }
+                }
+                BlockSizing::Images => match image_block_class(size) {
+                    Some(class) => (class, false),
+                    None => (size, true),
+                },
+            },
         };
         let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
             self.block(device, capacity)
         })?;
         let index = state.place(block);
-        if size > block_size || dedicate_everything() {
+        if own_block {
             // Its own block, freed when it is: nothing else is cut from it.
             state.dedicated.push(index);
             let block = &mut state.blocks[index];
@@ -231,19 +298,24 @@ impl Heap {
         bytes
     }
 
-    /// Blocks held, their bytes, and how many of those bytes are free.
-    pub fn usage(&self) -> (usize, u64, u64) {
+    /// Blocks held, their bytes, how many of those bytes are free, the largest
+    /// single free range, and how often a large request found only fragmented
+    /// space.
+    pub fn usage(&self) -> Usage {
         let state = self.state.lock().expect("buffer heap");
-        let live = state.blocks.iter().filter(|block| block.size > 0);
-        let free = live
-            .clone()
-            .map(|block| block.free.iter().map(|(_, size)| size).sum::<u64>())
-            .sum();
-        (
-            live.clone().count(),
-            live.map(|block| block.size).sum(),
-            free,
-        )
+        let mut usage = Usage {
+            failed_large_requests: state.failed_large_requests,
+            ..Usage::default()
+        };
+        for block in state.blocks.iter().filter(|block| block.size > 0) {
+            usage.blocks += 1;
+            usage.bytes += block.size;
+            for (_, size) in &block.free {
+                usage.free += size;
+                usage.largest_free = usage.largest_free.max(*size);
+            }
+        }
+        usage
     }
 
     /// # Safety
@@ -343,9 +415,12 @@ impl State {
             .collect()
     }
 
-    /// First fit across the blocks, honouring `alignment` inside the range.
+    /// Best fit across the blocks, honouring `alignment` inside the range: the
+    /// free run which leaves the smallest remainder, so a large request does
+    /// not consume the only run a later one could have used.
     fn carve(&mut self, size: u64, alignment: u64) -> Option<Allocation> {
-        for (index, block) in self.blocks.iter_mut().enumerate() {
+        let mut best: Option<(usize, usize, u64, u64, u64)> = None;
+        for (index, block) in self.blocks.iter().enumerate() {
             if block.size == 0 {
                 continue;
             }
@@ -355,33 +430,48 @@ impl State {
                 if head + size > length {
                     continue;
                 }
-                block.free.remove(at);
-                if head > 0 {
-                    block.free.insert(at, (start, head));
+                let leftover = length - head - size;
+                if best.is_none_or(|(_, _, _, _, best_leftover)| leftover < best_leftover) {
+                    best = Some((index, at, aligned, head, leftover));
                 }
-                let tail = start + length - (aligned + size);
-                if tail > 0 {
-                    let after = at + usize::from(head > 0);
-                    block.free.insert(after, (aligned + size, tail));
-                }
-                let pristine = aligned >= block.reached;
-                block.reached = block.reached.max(aligned + size);
-                return Some(Allocation {
-                    memory: block.memory,
-                    contents: match block.contents.is_null() {
-                        true => std::ptr::null_mut(),
-                        // SAFETY: `aligned` is inside a mapping of `block.size`.
-                        false => unsafe { block.contents.add(aligned as usize) },
-                    },
-                    block: Some(index),
-                    generation: block.generation,
-                    offset: aligned,
-                    size,
-                    pristine,
-                });
             }
         }
-        None
+        let Some((index, at, aligned, head, _)) = best else {
+            let free = self
+                .blocks
+                .iter()
+                .flat_map(|block| block.free.iter().map(|(_, size)| size))
+                .sum::<u64>();
+            if size >= FRAGMENTATION_REQUEST && free >= size {
+                self.failed_large_requests += 1;
+            }
+            return None;
+        };
+        let block = &mut self.blocks[index];
+        let (start, length) = block.free.remove(at);
+        if head > 0 {
+            block.free.insert(at, (start, head));
+        }
+        let tail = start + length - (aligned + size);
+        if tail > 0 {
+            let after = at + usize::from(head > 0);
+            block.free.insert(after, (aligned + size, tail));
+        }
+        let pristine = aligned >= block.reached;
+        block.reached = block.reached.max(aligned + size);
+        Some(Allocation {
+            memory: block.memory,
+            contents: match block.contents.is_null() {
+                true => std::ptr::null_mut(),
+                // SAFETY: `aligned` is inside a mapping of `block.size`.
+                false => unsafe { block.contents.add(aligned as usize) },
+            },
+            block: Some(index),
+            generation: block.generation,
+            offset: aligned,
+            size,
+            pristine,
+        })
     }
 }
 
@@ -468,6 +558,7 @@ mod tests {
             blocks: vec![block(1024)],
             dedicated: Vec::new(),
             generations: 0,
+            failed_large_requests: 0,
         };
         let first = state.carve(8, 1).expect("room");
         assert_eq!(first.offset, 0);
@@ -476,6 +567,60 @@ mod tests {
         // The bytes between the two are still available.
         let head = state.carve(8, 1).expect("room");
         assert_eq!(head.offset, 8);
+    }
+
+    #[test]
+    fn best_fit_takes_the_free_range_with_the_smallest_remainder() {
+        let mut tight = block(256);
+        tight.generation = 7;
+        let mut state = State {
+            blocks: vec![block(1024), tight],
+            dedicated: Vec::new(),
+            generations: 0,
+            failed_large_requests: 0,
+        };
+        let allocation = state.carve(128, 1).expect("room");
+        assert_eq!(allocation.block, Some(1), "the tighter free range wins");
+    }
+
+    #[test]
+    fn image_blocks_round_up_to_a_size_class() {
+        assert_eq!(image_block_class(1), Some(1 << 20));
+        assert_eq!(image_block_class(2 << 20), Some(4 << 20));
+        assert_eq!(image_block_class(4 << 20), Some(4 << 20));
+        assert_eq!(image_block_class(33 << 20), Some(64 << 20));
+        assert_eq!(image_block_class((64 << 20) + 1), None);
+    }
+
+    #[test]
+    fn a_shared_block_scales_with_its_heap_capacity() {
+        assert_eq!(scaled_block(256 << 20, false), 4 << 20);
+        assert_eq!(scaled_block(2 << 30, false), 32 << 20);
+        assert_eq!(scaled_block(64 << 30, false), 64 << 20);
+        // The low-memory profile keeps the block small however large the heap.
+        assert_eq!(scaled_block(2 << 30, true), 16 << 20);
+        assert_eq!(scaled_block(256 << 20, true), 4 << 20);
+    }
+
+    #[test]
+    fn a_large_request_which_only_finds_fragments_is_counted() {
+        let fragmented = || {
+            let mut block = block(1 << 20);
+            block.free = vec![(0, 512 << 10), (512 << 10, 512 << 10)];
+            block
+        };
+        let mut state = State {
+            blocks: vec![fragmented(), fragmented()],
+            dedicated: Vec::new(),
+            generations: 0,
+            failed_large_requests: 0,
+        };
+        assert!(state.carve(1 << 20, 1).is_none(), "two halves fit nothing");
+        assert_eq!(state.failed_large_requests, 1);
+        // A request larger than the heap's total free space is capacity, not
+        // fragmentation.
+        assert!(state.carve(8 << 20, 1).is_none());
+        assert_eq!(state.failed_large_requests, 1);
     }
 
     /// A range some earlier buffer used is not pristine, so its new owner
@@ -487,6 +632,7 @@ mod tests {
             blocks: vec![block(1024)],
             dedicated: Vec::new(),
             generations: 0,
+            failed_large_requests: 0,
         };
         let first = state.carve(128, 1).expect("room");
         assert!(first.pristine);
@@ -506,6 +652,7 @@ mod tests {
             blocks: vec![block(1024), block(2048), block(4096), block(0)],
             dedicated: Vec::new(),
             generations: 0,
+            failed_large_requests: 0,
         };
         state.dedicated.push(2);
         state.carve(64, 1).expect("room");
@@ -518,6 +665,7 @@ mod tests {
             blocks: vec![block(1024), block(1024)],
             dedicated: Vec::new(),
             generations: 0,
+            failed_large_requests: 0,
         };
         state.blocks[0].size = 0;
         state.blocks[0].free.clear();
@@ -557,6 +705,7 @@ mod tests {
             blocks: vec![block(1024)],
             dedicated: Vec::new(),
             generations: 0,
+            failed_large_requests: 0,
         };
         let mut taken = Vec::new();
         while let Some(allocation) = state.carve(128, 1) {
