@@ -41,7 +41,7 @@ pub(super) fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentMo
         }
     });
 
-    let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+    let low_memory = crate::gpu::low_memory();
     let default_mode = USER_PRESENTATION_MODE.unwrap_or(if low_memory {
         vk::PresentModeKHR::FIFO
     } else {

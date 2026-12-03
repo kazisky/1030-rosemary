@@ -10,6 +10,9 @@ pub struct Adapter {
     pub handle: usize,
     pub name: String,
     pub recommended_working_set: u64,
+    /// Whether `ROSEMARY_METAL_LOW_MEMORY=auto` should enable the profile for
+    /// this adapter.
+    pub low_memory_suggested: bool,
     pub target: metal_translate::TargetProfile,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
@@ -194,6 +197,7 @@ fn initialize() -> Result<State, String> {
                     handle: handle.as_raw() as usize,
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
+                    low_memory_suggested: low_memory_suggested(&properties, &memory),
                     target,
                     gpu: OnceLock::new(),
                 },
@@ -251,6 +255,25 @@ fn adapter_rank(
         device_local_memory,
         max_image_dimension_2d: properties.limits.max_image_dimension2_d,
     }
+}
+
+/// Whether the profile `auto` should turn on: an integrated adapter, or at
+/// most 4 GiB of device-local memory. A device with no device-local heap at
+/// all - a CPU implementation - counts as low memory too.
+fn low_memory_suggested(
+    properties: &vk::PhysicalDeviceProperties,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+) -> bool {
+    const LOW_MEMORY_DEVICE_LOCAL: u64 = 4 << 30;
+    if properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
+        return true;
+    }
+    let capacity = memory.memory_heaps[..memory.memory_heap_count as usize]
+        .iter()
+        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|heap| heap.size)
+        .sum::<u64>();
+    capacity <= LOW_MEMORY_DEVICE_LOCAL
 }
 
 fn recommended_working_set(

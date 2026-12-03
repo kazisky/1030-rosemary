@@ -17,7 +17,7 @@ const MAX_BLOCK: u64 = 256 << 20;
 fn block_size() -> u64 {
     #[dynamic]
     static SIZE: u64 = {
-        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
+        let low_memory = crate::gpu::low_memory();
         let default = if low_memory {
             16u64 << 20
         } else {

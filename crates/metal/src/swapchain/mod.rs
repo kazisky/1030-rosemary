@@ -30,8 +30,7 @@ const NATIVE_SCENE_GPU_BUDGET_EXHAUSTED: &str = "native AppKit GPU scene budget 
 fn window_gpu_payload_budget() -> u64 {
     #[static_init::dynamic]
     static BUDGET: u64 = {
-        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
-        let default = if low_memory {
+        let default = if crate::gpu::low_memory() {
             256u64 << 20
         } else {
             DEFAULT_WINDOW_GPU_PAYLOAD_BUDGET
@@ -153,8 +152,7 @@ const MAX_FRAMES_IN_FLIGHT: usize = 8;
 fn frames_in_flight() -> usize {
     #[static_init::dynamic]
     static FRAMES: usize = {
-        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
-        let default = if low_memory {
+        let default = if crate::gpu::low_memory() {
             3
         } else {
             DEFAULT_FRAMES_IN_FLIGHT

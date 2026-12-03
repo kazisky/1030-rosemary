@@ -33,7 +33,7 @@ pub(super) fn host_memory_fallback() -> bool {
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false" | "no"
         ),
-        Err(_) => std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some(),
+        Err(_) => crate::gpu::low_memory(),
     };
 
     *ENABLED

@@ -70,6 +70,46 @@ pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
 pub use trace::{milestone, report_once, trace, trace_once};
 
+/// Whether the low-memory profile is on.
+///
+/// `ROSEMARY_METAL_LOW_MEMORY` accepts `1`/`on`/`true`/`yes`,
+/// `0`/`off`/`false`/`no`, and `auto`. `auto` enables the profile on the
+/// selected adapter when it is integrated or has at most 4 GiB of
+/// device-local memory. Unset is off, and an unrecognised value is on, as it
+/// always was for a non-empty value.
+pub(crate) fn low_memory() -> bool {
+    #[dynamic]
+    static SETTING: ProfileSetting =
+        profile_setting(std::env::var("ROSEMARY_METAL_LOW_MEMORY").ok().as_deref());
+
+    match *SETTING {
+        ProfileSetting::On => true,
+        ProfileSetting::Off => false,
+        // The adapter must exist before this can be decided. Every knob which
+        // asks is resolved after adapter selection: on first allocation, on
+        // logical device creation, or when a window is made.
+        ProfileSetting::Auto => crate::vulkan::adapters()
+            .ok()
+            .and_then(|adapters| adapters.first())
+            .is_some_and(|adapter| adapter.low_memory_suggested),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProfileSetting {
+    Off,
+    On,
+    Auto,
+}
+
+fn profile_setting(value: Option<&str>) -> ProfileSetting {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("0" | "off" | "false" | "no") => ProfileSetting::Off,
+        Some("auto") => ProfileSetting::Auto,
+        Some(_) => ProfileSetting::On,
+    }
+}
+
 type DescriptorLayoutKey = (Vec<(u32, vk::DescriptorType)>, vk::ShaderStageFlags, bool);
 type DescriptorLayouts = HashMap<DescriptorLayoutKey, vk::DescriptorSetLayout>;
 
@@ -322,8 +362,7 @@ struct ContextBudget {
 
 impl ContextBudget {
     fn new() -> Self {
-        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
-        let default_limit = if low_memory { 32 } else { 64 };
+        let default_limit = if low_memory() { 32 } else { 64 };
         let limit = std::env::var("ROSEMARY_METAL_MAX_COMMAND_BUFFERS")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -363,8 +402,11 @@ pub const UPLOAD_CHUNK: u64 = 256 << 10;
 fn staging_pool_bytes() -> u64 {
     #[static_init::dynamic]
     static BYTES: u64 = {
-        let low_memory = std::env::var_os("ROSEMARY_METAL_LOW_MEMORY").is_some();
-        let default = if low_memory { 16u64 << 20 } else { 64u64 << 20 };
+        let default = if low_memory() {
+            16u64 << 20
+        } else {
+            64u64 << 20
+        };
         std::env::var("ROSEMARY_METAL_STAGING_POOL_MB")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1306,6 +1348,17 @@ pub struct ImageDescription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_low_memory_profile_switches_on_only_for_a_set_value_or_auto() {
+        for value in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert_eq!(profile_setting(value), ProfileSetting::On, "{value:?}");
+        }
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert_eq!(profile_setting(value), ProfileSetting::Off, "{value:?}");
+        }
+        assert_eq!(profile_setting(Some(" auto ")), ProfileSetting::Auto);
+    }
 
     fn image(width: u32, height: u32, levels: u32, layers: u32) -> GpuImage {
         GpuImage {
