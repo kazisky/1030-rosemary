@@ -67,6 +67,7 @@ counters!(
     BufferZeroMicros = "buffer_zero_micros",
     BufferBlockMicros = "buffer_block_micros",
     HostFallbackBytes = "host_fallback_bytes",
+    ReclaimedBytes = "reclaimed_bytes",
     BindMicros = "bind_micros",
     PipelineMicros = "pipeline_micros",
     PipelinePeakMicros = "pipeline_micros_peak",

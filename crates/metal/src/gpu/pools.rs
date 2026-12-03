@@ -349,6 +349,28 @@ impl Gpu {
             .for_each(|buffer| self.destroy_buffer(buffer));
     }
 
+    /// Free every pooled staging buffer and upload chunk, for a caller which
+    /// has just failed to allocate. [`Self::trim_staging_buffers`] keeps the
+    /// pool warm for reuse; this gives all of it back.
+    pub(super) fn reclaim_staging_buffers(&self) -> u64 {
+        let staging: Vec<(GpuBuffer, std::time::Instant)> =
+            std::mem::take(&mut self.staging_buffers.lock().expect("staging buffers"));
+        let chunks: Vec<(GpuBuffer, std::time::Instant)> =
+            std::mem::take(&mut self.upload_chunks.lock().expect("upload chunks"));
+        let bytes = staging
+            .iter()
+            .chain(chunks.iter())
+            .map(|(buffer, _)| buffer.length)
+            .sum();
+        // `destroy_buffer` defers a buffer whose work is still in flight.
+        staging
+            .into_iter()
+            .chain(chunks)
+            .map(|(buffer, _)| buffer)
+            .for_each(|buffer| self.destroy_buffer(buffer));
+        bytes
+    }
+
     /// Hand back an upload chunk no pending submission still reads.
     pub fn release_upload_chunk(&self, chunk: GpuBuffer) {
         let mut chunks = self.upload_chunks.lock().expect("upload chunks");

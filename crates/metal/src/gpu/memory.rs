@@ -87,7 +87,59 @@ pub(super) fn note_memory_fallback(bytes: u64) {
     crate::stats::add(crate::stats::Counter::HostFallbackBytes, bytes);
 }
 
+/// Run `attempt`; if it fails and `reclaim` frees something, run it once more.
+///
+/// A failed allocation can mean the card is full of live resources, or that
+/// the allocator is holding empty blocks and pooled staging buffers. Only the
+/// second is worth retrying, so an error with nothing idle behind it is
+/// returned untouched.
+fn retry_after_reclaim<T>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+    reclaim: impl FnOnce() -> u64,
+) -> Result<T, String> {
+    let reason = match attempt() {
+        Ok(value) => return Ok(value),
+        Err(reason) => reason,
+    };
+    let freed = reclaim();
+    if freed == 0 {
+        return Err(reason);
+    }
+    match attempt() {
+        Ok(value) => {
+            report_once("device memory was short; reclaimed idle memory and retried");
+            Ok(value)
+        }
+        Err(again) => Err(format!(
+            "{reason}; a retry after reclaiming {freed} bytes failed with {again}"
+        )),
+    }
+}
+
 impl Gpu {
+    /// Try `attempt`; if it fails, give back idle memory and try once more.
+    fn with_reclaim<T>(&self, attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        retry_after_reclaim(attempt, || self.reclaim_device_memory())
+    }
+
+    /// Release every block and pooled buffer no resource is using. Returns
+    /// the bytes given back, which is zero when nothing was idle.
+    pub(super) fn reclaim_device_memory(&self) -> u64 {
+        let mut bytes = 0;
+        for heap in [self.buffers.get(), self.private_buffers.get()]
+            .into_iter()
+            .flatten()
+        {
+            bytes += heap.trim(&self.device);
+        }
+        for heap in self.private_images.iter().filter_map(OnceLock::get) {
+            bytes += heap.trim(&self.device);
+        }
+        bytes += self.reclaim_staging_buffers();
+        crate::stats::add(crate::stats::Counter::ReclaimedBytes, bytes);
+        bytes
+    }
+
     pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             bits & (1 << index) != 0
@@ -143,6 +195,15 @@ impl Gpu {
     }
 
     fn create_buffer_with(
+        &self,
+        length: u64,
+        zeroed: bool,
+        private: bool,
+    ) -> Result<GpuBuffer, String> {
+        self.with_reclaim(|| self.create_buffer_once(length, zeroed, private))
+    }
+
+    fn create_buffer_once(
         &self,
         length: u64,
         zeroed: bool,
@@ -639,6 +700,14 @@ impl Gpu {
     /// An image in memory of its own, or `placed` at an offset into a
     /// placement heap's.
     pub fn create_image_in(
+        &self,
+        description: &ImageDescription,
+        placed: Option<(Arc<Placement>, u64)>,
+    ) -> Result<GpuImage, String> {
+        self.with_reclaim(|| self.create_image_once(description, placed.clone()))
+    }
+
+    fn create_image_once(
         &self,
         description: &ImageDescription,
         placed: Option<(Arc<Placement>, u64)>,
@@ -1447,6 +1516,53 @@ mod tests {
             Some(1),
             "a system-memory type the device can reach is enough"
         );
+    }
+
+    #[test]
+    fn an_allocation_with_nothing_idle_to_reclaim_is_not_retried() {
+        let mut attempts = 0;
+        let result = retry_after_reclaim::<()>(
+            || {
+                attempts += 1;
+                Err("out of memory".into())
+            },
+            || 0,
+        );
+        assert_eq!(result.unwrap_err(), "out of memory");
+        assert_eq!(attempts, 1, "a retry with nothing freed cannot help");
+    }
+
+    #[test]
+    fn an_allocation_is_retried_once_after_reclaiming() {
+        let mut attempts = 0;
+        let result = retry_after_reclaim(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err("out of memory".into()),
+                    _ => Ok(7),
+                }
+            },
+            || 1 << 20,
+        );
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn a_retry_that_fails_reports_both_causes_and_stops() {
+        let mut attempts = 0;
+        let result = retry_after_reclaim::<()>(
+            || {
+                attempts += 1;
+                Err("out of memory".into())
+            },
+            || 1 << 20,
+        );
+        let reason = result.unwrap_err();
+        assert!(reason.contains("out of memory"), "{reason}");
+        assert!(reason.contains("retry"), "{reason}");
+        assert_eq!(attempts, 2, "only one retry");
     }
 
     #[test]

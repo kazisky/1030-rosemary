@@ -202,6 +202,35 @@ impl Heap {
         unsafe { self.release_memory(device, memory) };
     }
 
+    /// Release every block no allocation holds, for a caller which has just
+    /// failed to allocate. The allocator normally keeps a spare empty block
+    /// per heap, which is worth more to a steady program than to one which is
+    /// out of memory now.
+    pub fn trim(&self, device: &Device) -> u64 {
+        let mut state = self.state.lock().expect("buffer heap");
+        let empty = state.empty_blocks();
+        let mut memories = Vec::with_capacity(empty.len());
+        let mut bytes = 0;
+        for index in empty {
+            let block = &mut state.blocks[index];
+            memories.push(std::mem::replace(
+                &mut block.memory,
+                vk::DeviceMemory::null(),
+            ));
+            bytes += block.size;
+            block.contents = std::ptr::null_mut();
+            block.size = 0;
+            block.free.clear();
+        }
+        drop(state);
+        // SAFETY: every block taken was wholly free, so no live resource is
+        // bound into it; the same invariant `free` relies on.
+        for memory in memories {
+            unsafe { self.release_memory(device, memory) };
+        }
+        bytes
+    }
+
     /// Blocks held, their bytes, and how many of those bytes are free.
     pub fn usage(&self) -> (usize, u64, u64) {
         let state = self.state.lock().expect("buffer heap");
@@ -292,8 +321,16 @@ impl State {
 
     /// A wholly-free block to give back, once a second one is also free.
     fn spare_block(&self) -> Option<usize> {
-        let mut empty = self
-            .blocks
+        let mut empty = self.empty_blocks().into_iter();
+        let _keep = empty.next()?;
+        empty.next()
+    }
+
+    /// Wholly-free blocks no allocation holds. Dedicated blocks are excluded:
+    /// they are freed with the allocation that owns them, not returned to a
+    /// pool.
+    fn empty_blocks(&self) -> Vec<usize> {
+        self.blocks
             .iter()
             .enumerate()
             .filter(|(index, block)| {
@@ -302,9 +339,8 @@ impl State {
                     && block.free[0] == (0, block.size)
                     && !self.dedicated.contains(index)
             })
-            .map(|(index, _)| index);
-        let _keep = empty.next()?;
-        empty.next()
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// First fit across the blocks, honouring `alignment` inside the range.
@@ -460,6 +496,20 @@ mod tests {
         let again = state.carve(128, 1).expect("room");
         assert_eq!(again.offset, first.offset);
         assert!(!again.pristine);
+    }
+
+    /// Trimming is the pressure path: it gives back every empty block, where
+    /// `free` keeps one for reuse, and never a dedicated block.
+    #[test]
+    fn trimming_takes_every_empty_block_but_not_a_dedicated_one() {
+        let mut state = State {
+            blocks: vec![block(1024), block(2048), block(4096), block(0)],
+            dedicated: Vec::new(),
+            generations: 0,
+        };
+        state.dedicated.push(2);
+        state.carve(64, 1).expect("room");
+        assert_eq!(state.empty_blocks(), [1]);
     }
 
     #[test]

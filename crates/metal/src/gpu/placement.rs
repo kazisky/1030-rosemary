@@ -24,32 +24,53 @@ impl Placement {
         let memory_type = gpu
             .memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or("no device-local Vulkan memory type holds both buffers and images")?;
-        match allocate(gpu, size, memory_type) {
-            Ok(memory) => Ok(Arc::new(Self {
-                gpu,
-                memory,
-                size,
-                memory_type,
-            })),
-            // The guest sized this heap against a budget it thinks it has; a
-            // heap in system memory still works, just slower.
-            Err(reason) if host_memory_fallback() => {
-                let Some(fallback) = gpu.fallback_memory_type(bits, memory_type) else {
-                    return Err(reason);
-                };
-                let memory = allocate(gpu, size, fallback).map_err(|fallback| {
-                    format!("{reason}; the system-memory heap failed with {fallback}")
-                })?;
-                note_memory_fallback(size);
-                Ok(Arc::new(Self {
+        let reason = match allocate(gpu, size, memory_type) {
+            Ok(memory) => {
+                return Ok(Arc::new(Self {
                     gpu,
                     memory,
                     size,
-                    memory_type: fallback,
-                }))
+                    memory_type,
+                }));
             }
-            Err(reason) => Err(reason),
+            Err(reason) => reason,
+        };
+        // Empty blocks kept for reuse may be all that stands between the heap
+        // and system memory; give them back and try the card once more.
+        let reason = match gpu.reclaim_device_memory() {
+            0 => reason,
+            freed => match allocate(gpu, size, memory_type) {
+                Ok(memory) => {
+                    return Ok(Arc::new(Self {
+                        gpu,
+                        memory,
+                        size,
+                        memory_type,
+                    }));
+                }
+                Err(again) => {
+                    format!("{reason}; a retry after reclaiming {freed} bytes failed with {again}")
+                }
+            },
+        };
+        // The guest sized this heap against a budget it thinks it has; a
+        // heap in system memory still works, just slower.
+        if !host_memory_fallback() {
+            return Err(reason);
         }
+        let Some(fallback) = gpu.fallback_memory_type(bits, memory_type) else {
+            return Err(reason);
+        };
+        let memory = allocate(gpu, size, fallback).map_err(|fallback| {
+            format!("{reason}; the system-memory heap failed with {fallback}")
+        })?;
+        note_memory_fallback(size);
+        Ok(Arc::new(Self {
+            gpu,
+            memory,
+            size,
+            memory_type: fallback,
+        }))
     }
 
     /// Whether a resource with these requirements can be bound at `offset`.
