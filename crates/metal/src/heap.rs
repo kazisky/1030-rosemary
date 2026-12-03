@@ -33,9 +33,9 @@ pub enum BlockSizing {
     Images,
 }
 
-/// `ROSEMARY_METAL_HEAP_BLOCK_MB` sets the buffer/image heap block size in MiB.
-/// Smaller blocks reduce VRAM waste on low-memory GPUs at the cost of more
-/// allocations.
+/// `ROSEMARY_METAL_HEAP_BLOCK_MB` sets the buffer heap block size in MiB, and
+/// caps the image block classes. Smaller blocks reduce VRAM waste on
+/// low-memory GPUs at the cost of more allocations.
 #[inline(always)]
 fn block_override() -> Option<u64> {
     #[dynamic]
@@ -60,12 +60,23 @@ fn default_block(capacity: u64) -> u64 {
     block_override().unwrap_or_else(|| scaled_block(capacity, crate::gpu::low_memory()))
 }
 
-/// The smallest image block class which can hold `size`, or `None` when the
-/// request is larger than every class and needs a block of its own.
-fn image_block_class(size: u64) -> Option<u64> {
+/// The largest image block class a heap may use: the explicit override, or the
+/// profile's ceiling. A request above it gets a block of its own, so a small
+/// card never rounds a texture up into a 64 MiB block it cannot spare.
+fn image_block_ceiling(low_memory: bool) -> u64 {
+    block_override().unwrap_or(match low_memory {
+        true => LOW_MEMORY_BLOCK,
+        false => MAX_SCALED_BLOCK,
+    })
+}
+
+/// The smallest image block class which can hold `size` and is no larger than
+/// `ceiling`, or `None` when the request needs a block of its own.
+fn image_block_class(size: u64, ceiling: u64) -> Option<u64> {
     IMAGE_BLOCK_CLASSES
         .iter()
         .copied()
+        .filter(|class| *class <= ceiling)
         .find(|class| *class >= size)
 }
 
@@ -193,10 +204,12 @@ impl Heap {
                         false => (block, false),
                     }
                 }
-                BlockSizing::Images => match image_block_class(size) {
-                    Some(class) => (class, false),
-                    None => (size, true),
-                },
+                BlockSizing::Images => {
+                    match image_block_class(size, image_block_ceiling(crate::gpu::low_memory())) {
+                        Some(class) => (class, false),
+                        None => (size, true),
+                    }
+                }
             },
         };
         let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
@@ -585,11 +598,26 @@ mod tests {
 
     #[test]
     fn image_blocks_round_up_to_a_size_class() {
-        assert_eq!(image_block_class(1), Some(1 << 20));
-        assert_eq!(image_block_class(2 << 20), Some(4 << 20));
-        assert_eq!(image_block_class(4 << 20), Some(4 << 20));
-        assert_eq!(image_block_class(33 << 20), Some(64 << 20));
-        assert_eq!(image_block_class((64 << 20) + 1), None);
+        let ceiling = MAX_SCALED_BLOCK;
+        assert_eq!(image_block_class(1, ceiling), Some(1 << 20));
+        assert_eq!(image_block_class(2 << 20, ceiling), Some(4 << 20));
+        assert_eq!(image_block_class(4 << 20, ceiling), Some(4 << 20));
+        assert_eq!(image_block_class(33 << 20, ceiling), Some(64 << 20));
+        assert_eq!(image_block_class((64 << 20) + 1, ceiling), None);
+    }
+
+    #[test]
+    fn an_image_ceiling_turns_larger_requests_into_dedicated_blocks() {
+        // The low-memory profile stops at 16 MiB, so a 32 MiB texture gets a
+        // block of exactly its size rather than a 64 MiB one with 32 MiB to
+        // waste.
+        let ceiling = LOW_MEMORY_BLOCK;
+        assert_eq!(image_block_class(8 << 20, ceiling), Some(16 << 20));
+        assert_eq!(image_block_class(16 << 20, ceiling), Some(16 << 20));
+        assert_eq!(image_block_class(32 << 20, ceiling), None);
+        // An explicit override is a ceiling too, and may be below every class.
+        assert_eq!(image_block_class(1 << 20, 1 << 20), Some(1 << 20));
+        assert_eq!(image_block_class(2 << 20, 1 << 20), None);
     }
 
     #[test]
