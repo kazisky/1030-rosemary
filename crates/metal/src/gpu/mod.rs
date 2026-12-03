@@ -191,6 +191,9 @@ pub struct Gpu {
     /// VK_ERROR_DEVICE_LOST invalidates the logical device, not one window.
     pub(crate) lost: AtomicBool,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// `VK_EXT_memory_budget`'s snapshot, refreshed at most once a second.
+    /// Placement reads it as a hint; a failed allocation still spills.
+    memory_budget: Mutex<Option<CachedBudget>>,
     pub limits: vk::PhysicalDeviceLimits,
     pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
@@ -307,6 +310,14 @@ pub struct Gpu {
     host_import: Option<host::HostImport>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
+}
+
+/// A budget query's result, or its failure, and when it was taken. The
+/// failure is cached too, so a device without the extension is not queried on
+/// every allocation.
+struct CachedBudget {
+    snapshot: Option<crate::vulkan::MemoryBudgetSnapshot>,
+    refreshed: std::time::Instant,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -1049,6 +1060,7 @@ impl Gpu {
             presenter: crate::present::Presenter::new(),
             lost: AtomicBool::new(false),
             memory,
+            memory_budget: Mutex::new(None),
             limits: properties.limits,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),

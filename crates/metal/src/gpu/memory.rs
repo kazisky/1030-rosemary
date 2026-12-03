@@ -24,6 +24,32 @@ pub enum Fill {
     Overwritten,
 }
 
+/// A device-local allocation this large asks the budget where to go before it
+/// tries the device heap. Smaller ones fail cheaply and reclaim first; the
+/// failed allocate-per-resource pattern the budget exists to avoid is what
+/// large resources cause under pressure.
+const BUDGET_MIN_ALLOCATION: u64 = 4 << 20;
+
+/// Headroom kept free in a device-local heap even when the budget says an
+/// allocation would fit: other processes and the driver need some too.
+const BUDGET_RESERVE_MIN: u64 = 16 << 20;
+const BUDGET_RESERVE_MAX: u64 = 128 << 20;
+
+/// How long a budget snapshot stays current. The number is advisory and moves
+/// as the driver reallocates, and querying it per resource is not free.
+const BUDGET_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether `bytes` leaves less than the headroom a device-local heap should
+/// keep. A budget of zero is a driver which did not answer, not an empty heap.
+fn budget_is_short(available: u64, used: u64, bytes: u64) -> bool {
+    if available == 0 {
+        return false;
+    }
+    let reserve = (available / 16).clamp(BUDGET_RESERVE_MIN, BUDGET_RESERVE_MAX);
+    let used = used.min(available);
+    available - used < bytes.saturating_add(reserve)
+}
+
 /// Whether allocations may spill into host memory when device-local memory is
 /// exhausted. Enabled by the low-memory profile, and settable on its own.
 pub(super) fn host_memory_fallback() -> bool {
@@ -140,6 +166,47 @@ impl Gpu {
         bytes
     }
 
+    /// `VK_EXT_memory_budget`'s snapshot, refreshed at most once a second.
+    /// The result is a hint for placement; an allocation still fails safely
+    /// when the driver's number was wrong.
+    fn memory_budget(&self) -> Option<crate::vulkan::MemoryBudgetSnapshot> {
+        let mut cache = self.memory_budget.lock().expect("memory budget");
+        let now = std::time::Instant::now();
+        if cache
+            .as_ref()
+            .is_none_or(|cached| now.duration_since(cached.refreshed) >= BUDGET_REFRESH)
+        {
+            *cache = Some(CachedBudget {
+                snapshot: crate::vulkan::memory_budget(self.physical),
+                refreshed: now,
+            });
+        }
+        cache.as_ref().and_then(|cached| cached.snapshot)
+    }
+
+    /// Whether a `bytes` allocation in a device-local type should go straight
+    /// to a fallback heap. Only the low-memory profile asks the budget, and
+    /// only for large allocations: a small one is cheaper to try and reclaim.
+    fn device_memory_under_pressure(&self, memory_type: u32, bytes: u64) -> bool {
+        if !low_memory() || bytes < BUDGET_MIN_ALLOCATION {
+            return false;
+        }
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        if !self.memory.memory_heaps[heap]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            return false;
+        }
+        let Some(budget) = self.memory_budget() else {
+            return false;
+        };
+        // `heap_usage` is this process's current use, so it is coherent with
+        // the allocation about to be made. A budget-usage pair read once at
+        // startup would be stale immediately.
+        budget_is_short(budget.heap_budget[heap], budget.heap_usage[heap], bytes)
+    }
+
     pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             bits & (1 << index) != 0
@@ -224,19 +291,45 @@ impl Gpu {
         });
         // SAFETY: the buffer was just created by this device.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(*buffer) };
-        let mut host_fallback = false;
-        let mut heap = match private {
-            true => match self.private_buffer_heap(requirements.memory_type_bits) {
+        let private_type = private
+            .then(|| self.private_memory_type(requirements.memory_type_bits))
+            .flatten();
+        // Under pressure the budget can say the device-local heap is about to
+        // be full, in which case a failed `vkAllocateMemory` per resource is
+        // exactly the churn this avoids. The attempted-then-spilled path stays
+        // as the backstop: the number is advisory.
+        let prespill = private_type.is_some_and(|memory_type| {
+            host_memory_fallback()
+                && self.device_memory_under_pressure(memory_type, requirements.size)
+        });
+        let mut host_fallback = prespill;
+        let mut heap = if private && prespill {
+            self.buffer_heap(requirements.memory_type_bits)?
+        } else if private {
+            match self.private_buffer_heap(requirements.memory_type_bits) {
                 Ok(heap) => heap,
                 Err(_) if host_memory_fallback() => {
                     host_fallback = true;
                     self.buffer_heap(requirements.memory_type_bits)?
                 }
                 Err(reason) => return Err(reason),
-            },
-            false => self.buffer_heap(requirements.memory_type_bits)?,
+            }
+        } else {
+            self.buffer_heap(requirements.memory_type_bits)?
         };
         let mut allocation = heap.allocate(&self.device, requirements.size, requirements.alignment);
+        if allocation.is_err() && private && host_fallback {
+            // The budget was wrong, or the host heap is full: the device-local
+            // heap is still worth trying before failing the guest.
+            let local = self.private_buffer_heap(requirements.memory_type_bits)?;
+            if let Ok(local_allocation) =
+                local.allocate(&self.device, requirements.size, requirements.alignment)
+            {
+                heap = local;
+                host_fallback = false;
+                allocation = Ok(local_allocation);
+            }
+        }
         if allocation.is_err() && private && !host_fallback && host_memory_fallback() {
             let host = self.buffer_heap(requirements.memory_type_bits)?;
             if let Ok(host_allocation) =
@@ -399,12 +492,32 @@ impl Gpu {
         let usage = |(blocks, bytes, free): (usize, u64, u64)| {
             format!("{blocks}/{}MiB/{}MiB", bytes >> 20, free >> 20)
         };
+        let vram = self.memory_budget().map(|budget| {
+            let mut used = 0;
+            let mut capacity = 0;
+            for (index, heap) in self.memory.memory_heaps[..self.memory.memory_heap_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    let allowed = budget.heap_budget[index];
+                    capacity += allowed;
+                    used += budget.heap_usage[index].min(allowed);
+                }
+            }
+            format!(
+                " vram_used={}MiB vram_budget={}MiB",
+                used >> 20,
+                capacity >> 20
+            )
+        });
         Some(format!(
-            "shared_heap(blocks/held/free)={} private_heap={} image_heap={} host_imported={}MiB",
+            "shared_heap(blocks/held/free)={} private_heap={} image_heap={} host_imported={}MiB{}",
             usage(shared),
             usage(private),
             usage(images),
             imported >> 20,
+            vram.as_deref().unwrap_or_default(),
         ))
     }
 
@@ -466,6 +579,19 @@ impl Gpu {
         let memory_type = self
             .private_memory_type(requirements.memory_type_bits)
             .ok_or("no Vulkan memory type admits the texture")?;
+        // The same budget hint as a private buffer: a large texture which the
+        // budget says will not fit goes straight to system memory. A failed
+        // bind here falls through to device-local, since the hint can be
+        // stale.
+        if host_memory_fallback()
+            && self.device_memory_under_pressure(memory_type, requirements.size)
+            && let Some(fallback) =
+                self.fallback_memory_type(requirements.memory_type_bits, memory_type)
+            && let Ok(binding) = self.bind_image_to(image, requirements, dedicated, fallback)
+        {
+            note_memory_fallback(requirements.size);
+            return Ok(binding);
+        }
         match self.bind_image_to(image, requirements, dedicated, memory_type) {
             Ok(binding) => Ok(binding),
             Err(reason) if host_memory_fallback() => {
@@ -1516,6 +1642,19 @@ mod tests {
             Some(1),
             "a system-memory type the device can reach is enough"
         );
+    }
+
+    #[test]
+    fn a_budget_keeps_headroom_for_large_allocations() {
+        const GIB: u64 = 1 << 30;
+        // Plenty of room.
+        assert!(!budget_is_short(2 * GIB, 0, 4 << 20));
+        // Room for the request, but not for the request and the reserve.
+        assert!(budget_is_short(2 * GIB, 2 * GIB - (64 << 20), 4 << 20));
+        // A driver which did not answer is not an empty heap.
+        assert!(!budget_is_short(0, 0, 4 << 20));
+        // Usage above the budget still counts as short.
+        assert!(budget_is_short(2 * GIB, 3 * GIB, 4 << 20));
     }
 
     #[test]

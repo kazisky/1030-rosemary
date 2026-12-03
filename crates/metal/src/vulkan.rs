@@ -13,6 +13,9 @@ pub struct Adapter {
     /// Whether `ROSEMARY_METAL_LOW_MEMORY=auto` should enable the profile for
     /// this adapter.
     pub low_memory_suggested: bool,
+    /// Whether the device advertises `VK_EXT_memory_budget`, whose snapshot
+    /// placement uses as a hint.
+    memory_budget: bool,
     pub target: metal_translate::TargetProfile,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
@@ -89,6 +92,44 @@ pub fn adapters() -> Result<&'static [Adapter], &'static str> {
         Ok(state) => Ok(&state.adapters),
         Err(reason) => Err(reason),
     }
+}
+
+/// `VK_EXT_memory_budget`'s per-heap budget and usage, as the driver reports
+/// them now. The budget is advisory: NVIDIA's drifts with other processes and
+/// with its own accounting, so it decides where to try an allocation, never
+/// whether one may succeed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MemoryBudgetSnapshot {
+    pub heap_budget: [u64; vk::MAX_MEMORY_HEAPS],
+    pub heap_usage: [u64; vk::MAX_MEMORY_HEAPS],
+}
+
+/// Query the budget of a physical device already enumerated by [`adapters`].
+/// `None` where the driver does not advertise `VK_EXT_memory_budget`.
+pub(crate) fn memory_budget(physical: vk::PhysicalDevice) -> Option<MemoryBudgetSnapshot> {
+    let state = STATE.get()?.as_ref().ok()?;
+    if !state
+        .adapters
+        .iter()
+        .any(|adapter| adapter.handle == physical.as_raw() as usize && adapter.memory_budget)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: the physical device belongs to this live instance, and both
+    // structures live across the call.
+    unsafe {
+        state
+            .instance
+            .get_physical_device_memory_properties2(physical, &mut properties)
+    };
+    let mut snapshot = MemoryBudgetSnapshot::default();
+    for heap in 0..properties.memory_properties.memory_heap_count as usize {
+        snapshot.heap_budget[heap] = budget.heap_budget[heap];
+        snapshot.heap_usage[heap] = budget.heap_usage[heap];
+    }
+    Some(snapshot)
 }
 
 /// A second logical device over the first test adapter, for cross-device
@@ -198,6 +239,7 @@ fn initialize() -> Result<State, String> {
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
                     low_memory_suggested: low_memory_suggested(&properties, &memory),
+                    memory_budget: supports_memory_budget,
                     target,
                     gpu: OnceLock::new(),
                 },
