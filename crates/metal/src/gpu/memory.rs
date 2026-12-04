@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 /// Every Metal buffer can be bound or copied any way, so every one is made
@@ -22,6 +24,15 @@ pub enum Fill {
     /// Nothing, because the caller writes all of it before the device or the
     /// guest can read it.
     Overwritten,
+}
+
+/// The memory a fresh image is bound into: its own, a heap range, and how
+/// much of it came from a system-memory fallback.
+#[derive(Clone, Copy, Default)]
+struct ImageMemory {
+    memory: Option<vk::DeviceMemory>,
+    heap: Option<(u32, Allocation)>,
+    fallback_bytes: u64,
 }
 
 /// A device-local allocation this large asks the budget where to go before it
@@ -79,6 +90,31 @@ pub(super) fn host_memory_fallback() -> bool {
     *ENABLED
 }
 
+/// System-memory spill is a safety net, not a second GPU. The default limit
+/// scales with device-local memory, and `ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB`
+/// overrides it. Zero refuses every spill.
+const HOST_FALLBACK_MIN: u64 = 256 << 20;
+const HOST_FALLBACK_MAX: u64 = 2 << 30;
+
+fn scaled_host_fallback_limit(device_local: u64) -> u64 {
+    (device_local / 2).clamp(HOST_FALLBACK_MIN, HOST_FALLBACK_MAX)
+}
+
+pub(super) fn host_fallback_limit(device_local: u64) -> u64 {
+    #[dynamic]
+    static OVERRIDE: Option<u64> = std::env::var("ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|mib| mib << 20);
+
+    (*OVERRIDE).unwrap_or_else(|| scaled_host_fallback_limit(device_local))
+}
+
+/// Whether `bytes` more fit under a limit of `limit`, with no overflow.
+fn host_fallback_admits(live: u64, limit: u64, bytes: u64) -> bool {
+    live.checked_add(bytes).is_some_and(|total| total <= limit)
+}
+
 /// The best memory type to spill an allocation the device-local heaps no
 /// longer have room for: a large system-memory heap before a small mappable
 /// video-memory window, and a type the device can reach at all before one it
@@ -111,20 +147,6 @@ fn fallback_memory_type(
                 std::cmp::Reverse(*index),
             )
         })
-}
-
-/// Say once that device-local memory ran out and later resources live in
-/// system memory, which is slow but better than the guest dying.
-pub(super) fn note_memory_fallback(bytes: u64) {
-    #[static_init::dynamic]
-    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!(
-            "rosemary: Metal: device-local memory is full; placing later resources in system memory (ROSEMARY_METAL_HOST_MEMORY_FALLBACK)"
-        );
-    }
-    crate::stats::add(crate::stats::Counter::HostFallbackBytes, bytes);
 }
 
 /// Run `attempt`; if it fails and `reclaim` frees something, run it once more.
@@ -189,6 +211,75 @@ impl Gpu {
     /// Try `attempt`; if it fails, give back idle memory and try once more.
     fn with_reclaim<T>(&self, attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
         retry_after_reclaim(attempt, || self.reclaim_device_memory())
+    }
+
+    /// Whether `bytes` more fit under the system-memory fallback limit.
+    pub(super) fn host_fallback_admits(&self, bytes: u64) -> bool {
+        host_fallback_admits(
+            self.host_fallback_live.load(Ordering::Relaxed),
+            self.host_fallback_limit,
+            bytes,
+        )
+    }
+
+    /// Claim `bytes` of the system-memory fallback budget, or refuse when the
+    /// claim would exceed the limit. A claim which does not become a resource
+    /// must be given back with [`Self::release_host_fallback`].
+    pub(super) fn reserve_host_fallback(&self, bytes: u64) -> bool {
+        let mut live = self.host_fallback_live.load(Ordering::Relaxed);
+        loop {
+            if !host_fallback_admits(live, self.host_fallback_limit, bytes) {
+                return false;
+            }
+            match self.host_fallback_live.compare_exchange_weak(
+                live,
+                live + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => live = actual,
+            }
+        }
+    }
+
+    /// Note that `bytes` which now live in system memory were counted, and say
+    /// once that the device heap is full.
+    pub(super) fn note_host_fallback(&self, bytes: u64) {
+        crate::stats::add(crate::stats::Counter::HostFallbackBytes, bytes);
+        #[static_init::dynamic]
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if !NOTED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "rosemary: Metal: device-local memory is full; placing later resources in system memory (limit {} MiB, ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB)",
+                self.host_fallback_limit >> 20
+            );
+        }
+    }
+
+    /// Return `bytes` to the fallback budget when their resource goes.
+    pub(super) fn release_host_fallback(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .host_fallback_live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                Some(live.saturating_sub(bytes))
+            });
+    }
+
+    /// Say once that a spill was refused because the fallback limit is full.
+    pub(super) fn spill_refused(&self, bytes: u64) {
+        #[static_init::dynamic]
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if !NOTED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "rosemary: Metal: system-memory fallback limit of {} MiB reached; refusing a {} MiB spill (raise it with ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB)",
+                self.host_fallback_limit >> 20,
+                bytes >> 20
+            );
+        }
     }
 
     /// Take a retired shared buffer of `length`'s size class, if one is
@@ -418,6 +509,7 @@ impl Gpu {
         // as the backstop: the number is advisory.
         let prespill = private_type.is_some_and(|memory_type| {
             host_memory_fallback()
+                && self.host_fallback_admits(requirements.size)
                 && self.device_memory_under_pressure(memory_type, requirements.size)
         });
         let mut host_fallback = prespill;
@@ -426,11 +518,18 @@ impl Gpu {
         } else if private {
             match self.private_buffer_heap(requirements.memory_type_bits) {
                 Ok(heap) => heap,
-                Err(_) if host_memory_fallback() => {
+                Err(_reason)
+                    if host_memory_fallback() && self.host_fallback_admits(requirements.size) =>
+                {
                     host_fallback = true;
                     self.buffer_heap(requirements.memory_type_bits)?
                 }
-                Err(reason) => return Err(reason),
+                Err(reason) => {
+                    if host_memory_fallback() {
+                        self.spill_refused(requirements.size);
+                    }
+                    return Err(reason);
+                }
             }
         } else {
             self.buffer_heap(requirements.memory_type_bits)?
@@ -449,19 +548,20 @@ impl Gpu {
             }
         }
         if allocation.is_err() && private && !host_fallback && host_memory_fallback() {
-            let host = self.buffer_heap(requirements.memory_type_bits)?;
-            if let Ok(host_allocation) =
-                host.allocate(&self.device, requirements.size, requirements.alignment)
-            {
-                heap = host;
-                host_fallback = true;
-                allocation = Ok(host_allocation);
+            if self.host_fallback_admits(requirements.size) {
+                let host = self.buffer_heap(requirements.memory_type_bits)?;
+                if let Ok(host_allocation) =
+                    host.allocate(&self.device, requirements.size, requirements.alignment)
+                {
+                    heap = host;
+                    host_fallback = true;
+                    allocation = Ok(host_allocation);
+                }
+            } else {
+                self.spill_refused(requirements.size);
             }
         }
         let allocation = allocation?;
-        if host_fallback {
-            note_memory_fallback(requirements.size);
-        }
         let allocation = Guard::new(allocation, |allocation| {
             heap.free(&self.device, allocation);
         });
@@ -471,6 +571,13 @@ impl Gpu {
                 .bind_buffer_memory(*buffer, allocation.memory, allocation.offset())
         }
         .map_err(|error| format!("vkBindBufferMemory failed with {error:?}"))?;
+        if host_fallback {
+            if !self.reserve_host_fallback(requirements.size) {
+                self.spill_refused(requirements.size);
+                return Err("system-memory fallback limit reached".into());
+            }
+            self.note_host_fallback(requirements.size);
+        }
         let (buffer, allocation) = (buffer.take(), allocation.take());
         // A guest which reads a fresh buffer before writing it must not see the
         // bytes of a buffer this block last held. Memory the driver has just
@@ -575,6 +682,9 @@ impl Gpu {
     }
 
     pub(super) fn destroy_buffer_now(&self, buffer: GpuBuffer) {
+        if buffer.host_fallback {
+            self.release_host_fallback(buffer.allocation.size());
+        }
         // SAFETY: the caller guarantees the buffer is idle.
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
         let heap = match (buffer.private, buffer.host_fallback) {
@@ -617,7 +727,8 @@ impl Gpu {
         let imported = self
             .host_imported
             .load(std::sync::atomic::Ordering::Relaxed);
-        if shared.blocks + private.blocks + images.blocks == 0 && imported == 0 {
+        let fallback = self.host_fallback_live.load(Ordering::Relaxed);
+        if shared.blocks + private.blocks + images.blocks == 0 && imported == 0 && fallback == 0 {
             return None;
         }
         let usage = |usage: Usage| {
@@ -650,11 +761,13 @@ impl Gpu {
             )
         });
         Some(format!(
-            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB{}",
+            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB host_fallback={}MiB/{}MiB{}",
             usage(shared),
             usage(private),
             usage(images),
             imported >> 20,
+            fallback >> 20,
+            self.host_fallback_limit >> 20,
             vram.as_deref().unwrap_or_default(),
         ))
     }
@@ -718,35 +831,59 @@ impl Gpu {
         requirements: &vk::MemoryRequirements,
         dedicated: bool,
         usage: vk::ImageUsageFlags,
-    ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
+    ) -> Result<ImageMemory, String> {
         let memory_type = self
             .private_memory_type(requirements.memory_type_bits)
             .ok_or("no Vulkan memory type admits the texture")?;
+        let spill = |memory_type: u32| -> Result<ImageMemory, String> {
+            if !self.reserve_host_fallback(requirements.size) {
+                self.spill_refused(requirements.size);
+                return Err("system-memory fallback limit reached".into());
+            }
+            match self.bind_image_to(image, requirements, dedicated, memory_type) {
+                Ok((memory, heap)) => Ok(ImageMemory {
+                    memory,
+                    heap,
+                    fallback_bytes: requirements.size,
+                }),
+                Err(reason) => {
+                    self.release_host_fallback(requirements.size);
+                    Err(reason)
+                }
+            }
+        };
         // The same budget hint as a private buffer, but only for a sampled
         // texture: an attachment is the one resource whose spill is felt in
         // every frame. A failed pre-spill falls through to device-local,
         // since the hint can be stale.
         if host_memory_fallback()
+            && self.host_fallback_admits(requirements.size)
             && image_spill_preferred(usage)
             && self.device_memory_under_pressure(memory_type, requirements.size)
             && let Some(fallback) =
                 self.fallback_memory_type(requirements.memory_type_bits, memory_type)
-            && let Ok(binding) = self.bind_image_to(image, requirements, dedicated, fallback)
+            && let Ok(binding) = spill(fallback)
         {
-            note_memory_fallback(requirements.size);
+            self.note_host_fallback(requirements.size);
             return Ok(binding);
         }
         match self.bind_image_to(image, requirements, dedicated, memory_type) {
-            Ok(binding) => Ok(binding),
-            Err(reason) if host_memory_fallback() => {
+            Ok((memory, heap)) => Ok(ImageMemory {
+                memory,
+                heap,
+                fallback_bytes: 0,
+            }),
+            Err(reason)
+                if host_memory_fallback() && self.host_fallback_admits(requirements.size) =>
+            {
                 let Some(fallback) =
                     self.fallback_memory_type(requirements.memory_type_bits, memory_type)
                 else {
                     return Err(reason);
                 };
-                match self.bind_image_to(image, requirements, dedicated, fallback) {
+                match spill(fallback) {
                     Ok(binding) => {
-                        note_memory_fallback(requirements.size);
+                        self.note_host_fallback(requirements.size);
                         Ok(binding)
                     }
                     Err(fallback) => Err(format!(
@@ -754,7 +891,12 @@ impl Gpu {
                     )),
                 }
             }
-            Err(reason) => Err(reason),
+            Err(reason) => {
+                if host_memory_fallback() {
+                    self.spill_refused(requirements.size);
+                }
+                Err(reason)
+            }
         }
     }
 
@@ -1005,18 +1147,19 @@ impl Gpu {
         let (requirements, dedicated) = self.image_memory_requirements(*image);
         let bind_unplaced = || {
             let memory = self.bind_private_image(*image, &requirements, dedicated, usage)?;
-            let memory = Guard::new(memory, |(memory, heap)| {
-                if let Some(memory) = memory {
+            let memory = Guard::new(memory, |binding: ImageMemory| {
+                if let Some(memory) = binding.memory {
                     // SAFETY: memory of this device's, bound to nothing
                     // which survives.
                     unsafe { self.device.free_memory(memory, None) };
                 }
-                if let Some((memory_type, allocation)) = heap {
+                if let Some((memory_type, allocation)) = binding.heap {
                     self.private_images[memory_type as usize]
                         .get()
                         .expect("the heap the range came from")
                         .free(&self.device, allocation);
                 }
+                self.release_host_fallback(binding.fallback_bytes);
             });
             Ok::<_, String>(memory)
         };
@@ -1055,7 +1198,7 @@ impl Gpu {
         // Metal's new textures read as zeros; a reused heap range does not.
         let reused = memory
             .as_ref()
-            .and_then(|memory| memory.1)
+            .and_then(|memory| memory.heap)
             .is_some_and(|(_, allocation)| !allocation.pristine);
         let zeros = match reused && block_extent(description.format) != (1, 1) {
             true => Some(self.zero_source()?),
@@ -1105,11 +1248,12 @@ impl Gpu {
             Ok(())
         })?;
         let view = view.take();
-        let (memory, heap) = memory.map_or((None, None), Guard::take);
+        let binding = memory.map_or(ImageMemory::default(), Guard::take);
         Ok(GpuImage {
             image: image.take(),
-            memory,
-            heap,
+            memory: binding.memory,
+            heap: binding.heap,
+            host_fallback_bytes: binding.fallback_bytes,
             placement,
             view,
             format: description.format,
@@ -1194,6 +1338,7 @@ impl Gpu {
             memory: None,
             heap: None,
             placement: None,
+            host_fallback_bytes: 0,
             view,
             format,
             aspect,
@@ -1216,6 +1361,7 @@ impl Gpu {
             memory: None,
             heap: None,
             placement: None,
+            host_fallback_bytes: 0,
             ..image
         };
         if let Some(image) = self.defer_destruction(image) {
@@ -1264,6 +1410,9 @@ impl Gpu {
     }
 
     pub(super) fn destroy_image_now(&self, image: GpuImage) {
+        if image.host_fallback_bytes > 0 {
+            self.release_host_fallback(image.host_fallback_bytes);
+        }
         // SAFETY: the caller guarantees the image is idle.
         unsafe {
             self.device.destroy_image_view(image.view, None);
@@ -1756,6 +1905,30 @@ mod tests {
             | vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT;
         memory
+    }
+
+    #[test]
+    fn the_fallback_limit_scales_with_device_memory() {
+        assert_eq!(scaled_host_fallback_limit(0), HOST_FALLBACK_MIN);
+        assert_eq!(scaled_host_fallback_limit(512 << 20), HOST_FALLBACK_MIN);
+        assert_eq!(scaled_host_fallback_limit(2 << 30), 1 << 30);
+        assert_eq!(scaled_host_fallback_limit(8 << 30), HOST_FALLBACK_MAX);
+    }
+
+    #[test]
+    fn a_spill_must_fit_under_the_fallback_limit() {
+        assert!(host_fallback_admits(0, 1 << 30, 1 << 20));
+        assert!(host_fallback_admits(
+            (1 << 30) - (1 << 20),
+            1 << 30,
+            1 << 20
+        ));
+        assert!(!host_fallback_admits(1 << 30, 1 << 30, 1));
+        assert!(!host_fallback_admits(0, 0, 1), "zero refuses every spill");
+        assert!(
+            !host_fallback_admits(u64::MAX, 1 << 30, 1),
+            "an overflowing sum is not admitted"
+        );
     }
 
     #[test]

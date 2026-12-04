@@ -13,7 +13,7 @@ mod trace;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, Once, OnceLock,
-    atomic::{AtomicBool, AtomicUsize},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize},
 };
 
 use ash::{Device, Entry, Instance, vk};
@@ -313,6 +313,11 @@ pub struct Gpu {
     host_import: Option<host::HostImport>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
+    /// Bytes currently allocated from system-memory fallback heaps, and the
+    /// limit above which another spill is refused. Without the limit a guest
+    /// which exceeds VRAM takes the host down with it.
+    host_fallback_live: std::sync::atomic::AtomicU64,
+    host_fallback_limit: u64,
 }
 
 /// A budget query's result, or its failure, and when it was taken. The
@@ -1050,6 +1055,13 @@ impl Gpu {
             vk::Sampler::null()
         };
 
+        let device_local = memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|heap| heap.size)
+            .sum::<u64>();
+        let host_fallback_limit = memory::host_fallback_limit(device_local);
+
         Ok(Self {
             device,
             physical,
@@ -1115,6 +1127,8 @@ impl Gpu {
             dmabuf,
             host_import,
             host_imported: std::sync::atomic::AtomicU64::new(0),
+            host_fallback_live: AtomicU64::new(0),
+            host_fallback_limit,
             calibration,
         })
     }
@@ -1186,6 +1200,10 @@ pub struct GpuImage {
     pub heap: Option<(u32, Allocation)>,
     /// The placement heap memory it is bound into, instead of `memory`.
     pub placement: Option<Arc<Placement>>,
+    /// Bytes this image holds in a system-memory fallback heap, which the
+    /// host fallback limit accounts for. Zero for a view, whose parent owns
+    /// the memory.
+    pub host_fallback_bytes: u64,
     pub view: vk::ImageView,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
@@ -1333,6 +1351,7 @@ impl GpuImage {
             memory: None,
             heap: None,
             placement: None,
+            host_fallback_bytes: 0,
             view: vk::ImageView::null(),
             format: vk::Format::UNDEFINED,
             aspect: vk::ImageAspectFlags::COLOR,

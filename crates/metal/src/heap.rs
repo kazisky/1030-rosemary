@@ -524,6 +524,11 @@ impl Allocation {
         self.offset
     }
 
+    /// The bytes this range holds, which a fallback budget accounts for.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// The allocation of a buffer which was never given one. Freeing it is a
     /// no-op, because it holds no range of any block.
     pub fn none() -> Self {

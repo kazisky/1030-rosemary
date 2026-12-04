@@ -219,8 +219,11 @@ fn report_memory() {
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let rss = starnix::process::usage(starnix::process::me())
+        .map(|usage| format!(" rss={}MiB", usage.resident_size >> 20))
+        .unwrap_or_default();
     eprintln!(
-        "rosemary: Metal: memory shared_buffers={}MiB {heaps}",
+        "rosemary: Metal: memory shared_buffers={}MiB{rss} {heaps}",
         crate::SHARED_BUFFER_BYTES.load(Ordering::Relaxed) >> 20,
     );
 }

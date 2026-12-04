@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::memory::{BUFFER_USAGE, host_memory_fallback, note_memory_fallback};
+use super::memory::{BUFFER_USAGE, host_memory_fallback};
 use super::*;
 
 /// A placement heap's memory. Every resource placed in it holds a reference,
@@ -14,6 +14,9 @@ pub struct Placement {
     pub(super) memory: vk::DeviceMemory,
     size: u64,
     memory_type: u32,
+    /// Bytes this heap holds in system memory, which the fallback budget
+    /// accounts for and gives back when the heap goes.
+    host_fallback_bytes: u64,
 }
 
 impl Placement {
@@ -31,6 +34,7 @@ impl Placement {
                     memory,
                     size,
                     memory_type,
+                    host_fallback_bytes: 0,
                 }));
             }
             Err(reason) => reason,
@@ -46,6 +50,7 @@ impl Placement {
                         memory,
                         size,
                         memory_type,
+                        host_fallback_bytes: 0,
                     }));
                 }
                 Err(again) => {
@@ -61,15 +66,30 @@ impl Placement {
         let Some(fallback) = gpu.fallback_memory_type(bits, memory_type) else {
             return Err(reason);
         };
-        let memory = allocate(gpu, size, fallback).map_err(|fallback| {
-            format!("{reason}; the system-memory heap failed with {fallback}")
-        })?;
-        note_memory_fallback(size);
+        if !gpu.host_fallback_admits(size) {
+            gpu.spill_refused(size);
+            return Err(reason);
+        }
+        if !gpu.reserve_host_fallback(size) {
+            gpu.spill_refused(size);
+            return Err(reason);
+        }
+        let memory = match allocate(gpu, size, fallback) {
+            Ok(memory) => memory,
+            Err(fallback) => {
+                gpu.release_host_fallback(size);
+                return Err(format!(
+                    "{reason}; the system-memory heap failed with {fallback}"
+                ));
+            }
+        };
+        gpu.note_host_fallback(size);
         Ok(Arc::new(Self {
             gpu,
             memory,
             size,
             memory_type: fallback,
+            host_fallback_bytes: size,
         }))
     }
 
@@ -103,6 +123,9 @@ impl Placement {
 
 impl Drop for Placement {
     fn drop(&mut self) {
+        if self.host_fallback_bytes > 0 {
+            self.gpu.release_host_fallback(self.host_fallback_bytes);
+        }
         // SAFETY: the heap and every resource bound into it are gone, and
         // each waited for the device before letting its reference go.
         unsafe { self.gpu.device.free_memory(self.memory, None) };
