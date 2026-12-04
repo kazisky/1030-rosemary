@@ -27,7 +27,8 @@ impl Placement {
         let memory_type = gpu
             .memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             .ok_or("no device-local Vulkan memory type holds both buffers and images")?;
-        let reason = match allocate(gpu, size, memory_type) {
+        let priority = gpu.placement_priority();
+        let reason = match allocate(gpu, size, memory_type, priority) {
             Ok(memory) => {
                 return Ok(Arc::new(Self {
                     gpu,
@@ -43,7 +44,7 @@ impl Placement {
         // and system memory; give them back and try the card once more.
         let reason = match gpu.reclaim_device_memory() {
             0 => reason,
-            freed => match allocate(gpu, size, memory_type) {
+            freed => match allocate(gpu, size, memory_type, priority) {
                 Ok(memory) => {
                     return Ok(Arc::new(Self {
                         gpu,
@@ -74,7 +75,7 @@ impl Placement {
             gpu.spill_refused(size);
             return Err(reason);
         }
-        let memory = match allocate(gpu, size, fallback) {
+        let memory = match allocate(gpu, size, fallback, None) {
             Ok(memory) => memory,
             Err(fallback) => {
                 gpu.release_host_fallback(size);
@@ -132,11 +133,25 @@ impl Drop for Placement {
     }
 }
 
-fn allocate(gpu: &Gpu, size: u64, memory_type: u32) -> Result<vk::DeviceMemory, String> {
+fn allocate(
+    gpu: &Gpu,
+    size: u64,
+    memory_type: u32,
+    priority: Option<f32>,
+) -> Result<vk::DeviceMemory, String> {
     let info = vk::MemoryAllocateInfo::default()
         .allocation_size(size)
         .memory_type_index(memory_type);
-    // SAFETY: a well-formed allocation on this live device.
+    let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default();
+    let info = match priority {
+        Some(value) => {
+            priority_info.priority = value;
+            info.push_next(&mut priority_info)
+        }
+        None => info,
+    };
+    // SAFETY: a well-formed allocation on this live device, and both
+    // structures outlive the call.
     unsafe { gpu.device.allocate_memory(&info, None) }
         .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))
 }

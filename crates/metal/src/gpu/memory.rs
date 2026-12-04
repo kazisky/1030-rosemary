@@ -90,6 +90,15 @@ pub(super) fn host_memory_fallback() -> bool {
     *ENABLED
 }
 
+/// `VK_EXT_memory_priority` values: the driver pages lower priorities out
+/// first, so render targets stay resident while transient and sampled memory
+/// may move. Images are the largest allocations and the costliest to page, so
+/// they outrank buffers; a render target outranks a texture only sampled.
+const PRIORITY_RENDER: f32 = 0.9;
+const PRIORITY_IMAGE: f32 = 0.75;
+const PRIORITY_BUFFER: f32 = 0.5;
+const PRIORITY_STAGING: f32 = 0.25;
+
 /// System-memory spill is a safety net, not a second GPU. The default limit
 /// scales with device-local memory, and `ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB`
 /// overrides it. Zero refuses every spill.
@@ -211,6 +220,27 @@ impl Gpu {
     /// Try `attempt`; if it fails, give back idle memory and try once more.
     fn with_reclaim<T>(&self, attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
         retry_after_reclaim(attempt, || self.reclaim_device_memory())
+    }
+
+    /// The priority to allocate memory of this kind with, or `None` where the
+    /// device has no memory-priority extension.
+    fn priority(&self, value: f32) -> Option<f32> {
+        self.memory_priority.then_some(value)
+    }
+
+    /// A texture which a pass only samples is more expendable than the
+    /// attachment it draws into, so the driver pages it out first.
+    fn image_priority(&self, usage: vk::ImageUsageFlags) -> Option<f32> {
+        self.priority(match image_spill_preferred(usage) {
+            true => PRIORITY_IMAGE,
+            false => PRIORITY_RENDER,
+        })
+    }
+
+    /// Placement heaps are guest-controlled and often hold render targets, so
+    /// they outrank ordinary buffers.
+    pub(super) fn placement_priority(&self) -> Option<f32> {
+        self.priority(PRIORITY_RENDER)
     }
 
     /// Whether `bytes` more fit under the system-memory fallback limit.
@@ -506,9 +536,12 @@ impl Gpu {
         // Under pressure the budget can say the device-local heap is about to
         // be full, in which case a failed `vkAllocateMemory` per resource is
         // exactly the churn this avoids. The attempted-then-spilled path stays
-        // as the backstop: the number is advisory.
+        // as the backstop: the number is advisory. A driver which pages
+        // device-local memory makes that choice itself, using the priorities
+        // set here, so leave it to the driver.
         let prespill = private_type.is_some_and(|memory_type| {
             host_memory_fallback()
+                && !self.pageable_memory
                 && self.host_fallback_admits(requirements.size)
                 && self.device_memory_under_pressure(memory_type, requirements.size)
         });
@@ -760,14 +793,19 @@ impl Gpu {
                 capacity >> 20
             )
         });
+        let pageable = match self.pageable_memory {
+            true => " pageable=1",
+            false => "",
+        };
         Some(format!(
-            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB host_fallback={}MiB/{}MiB{}",
+            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB host_fallback={}MiB/{}MiB{}{}",
             usage(shared),
             usage(private),
             usage(images),
             imported >> 20,
             fallback >> 20,
             self.host_fallback_limit >> 20,
+            pageable,
             vram.as_deref().unwrap_or_default(),
         ))
     }
@@ -786,9 +824,10 @@ impl Gpu {
             .memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
             .or_else(|| self.memory_type(bits, host))
             .ok_or("no Vulkan memory type is host visible and coherent")?;
-        Ok(self
-            .buffers
-            .get_or_init(|| Heap::new(index, true, self.heap_capacity(index), BlockSizing::Shared)))
+        Ok(self.buffers.get_or_init(|| {
+            Heap::new(index, true, self.heap_capacity(index), BlockSizing::Shared)
+                .with_priority(self.priority(PRIORITY_STAGING))
+        }))
     }
 
     /// The heap private buffers are cut from, of `private_memory_type`.
@@ -802,6 +841,7 @@ impl Gpu {
             .ok_or("no Vulkan memory type admits a private buffer")?;
         Ok(self.private_buffers.get_or_init(|| {
             Heap::new(index, false, self.heap_capacity(index), BlockSizing::Shared)
+                .with_priority(self.priority(PRIORITY_BUFFER))
         }))
     }
 
@@ -835,12 +875,13 @@ impl Gpu {
         let memory_type = self
             .private_memory_type(requirements.memory_type_bits)
             .ok_or("no Vulkan memory type admits the texture")?;
+        let priority = self.image_priority(usage);
         let spill = |memory_type: u32| -> Result<ImageMemory, String> {
             if !self.reserve_host_fallback(requirements.size) {
                 self.spill_refused(requirements.size);
                 return Err("system-memory fallback limit reached".into());
             }
-            match self.bind_image_to(image, requirements, dedicated, memory_type) {
+            match self.bind_image_to(image, requirements, dedicated, memory_type, None) {
                 Ok((memory, heap)) => Ok(ImageMemory {
                     memory,
                     heap,
@@ -855,8 +896,10 @@ impl Gpu {
         // The same budget hint as a private buffer, but only for a sampled
         // texture: an attachment is the one resource whose spill is felt in
         // every frame. A failed pre-spill falls through to device-local,
-        // since the hint can be stale.
+        // since the hint can be stale. As for a buffer, a pageable driver
+        // chooses for itself.
         if host_memory_fallback()
+            && !self.pageable_memory
             && self.host_fallback_admits(requirements.size)
             && image_spill_preferred(usage)
             && self.device_memory_under_pressure(memory_type, requirements.size)
@@ -867,7 +910,7 @@ impl Gpu {
             self.note_host_fallback(requirements.size);
             return Ok(binding);
         }
-        match self.bind_image_to(image, requirements, dedicated, memory_type) {
+        match self.bind_image_to(image, requirements, dedicated, memory_type, priority) {
             Ok((memory, heap)) => Ok(ImageMemory {
                 memory,
                 heap,
@@ -906,6 +949,7 @@ impl Gpu {
         requirements: &vk::MemoryRequirements,
         dedicated: bool,
         memory_type: u32,
+        priority: Option<f32>,
     ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
         let heap = &self.private_images[memory_type as usize];
         let heap = heap.get_or_init(|| {
@@ -915,6 +959,7 @@ impl Gpu {
                 self.heap_capacity(memory_type),
                 BlockSizing::Images,
             )
+            .with_priority(self.priority(PRIORITY_IMAGE))
         });
         // A heap which cannot allocate another block may still leave room
         // for an allocation of exactly this image's size.
@@ -941,8 +986,16 @@ impl Gpu {
             .allocation_size(requirements.size)
             .memory_type_index(memory_type)
             .push_next(&mut dedicated);
+        let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default();
+        let info = match priority {
+            Some(value) => {
+                priority_info.priority = value;
+                info.push_next(&mut priority_info)
+            }
+            None => info,
+        };
         // SAFETY: a well-formed allocation on this live device, dedicated to
-        // an image of its own.
+        // an image of its own, and both structures outlive the call.
         let memory = unsafe { self.device.allocate_memory(&info, None) }
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
         let memory = Guard::new(memory, |memory| {

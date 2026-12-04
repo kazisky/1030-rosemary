@@ -164,6 +164,9 @@ pub struct Heap {
     /// The memory heap's capacity, which scales a shared heap's default block.
     capacity: u64,
     sizing: BlockSizing,
+    /// The priority a block names to `VK_EXT_memory_priority`, so the driver
+    /// pages this heap's memory before a more important one.
+    priority: Option<f32>,
     state: Mutex<State>,
 }
 
@@ -174,8 +177,17 @@ impl Heap {
             mapped,
             capacity,
             sizing,
+            priority: None,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Name the priority this heap's blocks are allocated with. `None` leaves
+    /// the driver's default, which is what a device without the extension
+    /// gets.
+    pub fn with_priority(mut self, priority: Option<f32>) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Carve `size` bytes out, allocating another block where none has room.
@@ -349,7 +361,16 @@ impl Heap {
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(self.memory_type);
-        // SAFETY: a well-formed allocation on this live device.
+        let mut priority = vk::MemoryPriorityAllocateInfoEXT::default();
+        let info = match self.priority {
+            Some(value) => {
+                priority.priority = value;
+                info.push_next(&mut priority)
+            }
+            None => info,
+        };
+        // SAFETY: a well-formed allocation on this live device, and the
+        // priority structure outlives the call.
         let memory = unsafe { device.allocate_memory(&info, None) }
             .map_err(|error| format!("vkAllocateMemory of {size} bytes failed with {error:?}"))?;
         if !self.mapped {
@@ -557,6 +578,14 @@ mod tests {
             reached: 0,
             generation: 0,
         }
+    }
+
+    #[test]
+    fn a_heap_names_the_priority_its_blocks_are_allocated_with() {
+        let heap = Heap::new(0, false, 1 << 30, BlockSizing::Shared).with_priority(Some(0.75));
+        assert_eq!(heap.priority, Some(0.75));
+        let heap = Heap::new(0, false, 1 << 30, BlockSizing::Shared);
+        assert_eq!(heap.priority, None, "no extension leaves the default");
     }
 
     #[test]

@@ -134,6 +134,12 @@ struct DeviceCapabilities {
     extended_dynamic_state: bool,
     dynamic_rendering: bool,
     dynamic_raster: bool,
+    /// Whether `VK_EXT_memory_priority` lets an allocation name how readily
+    /// the driver may page it out.
+    memory_priority: bool,
+    /// Whether the driver may page device-local memory to system memory
+    /// instead of failing an allocation. Depends on memory priority.
+    pageable_memory: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -318,6 +324,11 @@ pub struct Gpu {
     /// which exceeds VRAM takes the host down with it.
     host_fallback_live: std::sync::atomic::AtomicU64,
     host_fallback_limit: u64,
+    /// Whether an allocation may name a memory priority the driver uses when
+    /// it pages device-local memory.
+    pub(crate) memory_priority: bool,
+    /// Whether the driver may page device-local memory to system memory.
+    pub(crate) pageable_memory: bool,
 }
 
 /// A budget query's result, or its failure, and when it was taken. The
@@ -564,6 +575,14 @@ fn create_device(
         swapchain_maintenance1: capabilities.swapchain_maintenance1.into(),
         ..Default::default()
     };
+    let mut memory_priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT {
+        memory_priority: capabilities.memory_priority.into(),
+        ..Default::default()
+    };
+    let mut pageable_memory = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {
+        pageable_device_local_memory: capabilities.pageable_memory.into(),
+        ..Default::default()
+    };
 
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(queues)
@@ -616,6 +635,12 @@ fn create_device(
     if capabilities.dynamic_raster {
         create_info = create_info.push_next(&mut dynamic_raster);
     }
+    if capabilities.memory_priority {
+        create_info = create_info.push_next(&mut memory_priority);
+    }
+    if capabilities.pageable_memory {
+        create_info = create_info.push_next(&mut pageable_memory);
+    }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
     unsafe { instance.create_device(physical, &create_info, None) }
@@ -641,6 +666,22 @@ fn mirror_clamp_support(core_feature: bool, extension: bool) -> (bool, bool) {
         true => (true, false),
         false => (false, extension),
     }
+}
+
+/// Whether to let the driver page device-local memory to system memory where
+/// it offers that. Paging only happens under pressure, so it is on by default;
+/// `ROSEMARY_METAL_PAGEABLE_MEMORY=0` keeps every allocation resident and
+/// turns pressure back into allocation failures.
+fn pageable_memory_enabled() -> bool {
+    #[static_init::dynamic]
+    static ENABLED: bool = match std::env::var("ROSEMARY_METAL_PAGEABLE_MEMORY") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    };
+    *ENABLED
 }
 
 /// A render pass is keyed by the formats and load/store actions of its
@@ -917,6 +958,37 @@ impl Gpu {
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        // A driver which can page device-local memory to host memory turns an
+        // out-of-VRAM allocation into a slower one instead of a failure, which
+        // is what keeps a guest whose working set exceeds a small card alive.
+        // Pageable memory builds on memory priorities, so enable the pair
+        // where both are offered.
+        let memory_priority = has(ash::ext::memory_priority::NAME) && {
+            let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut priority);
+            // SAFETY: the extension is advertised and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            priority.memory_priority == vk::TRUE
+        };
+        if memory_priority {
+            enabled.push(ash::ext::memory_priority::NAME.as_ptr());
+        }
+        let pageable_memory = memory_priority
+            && pageable_memory_enabled()
+            && has(ash::ext::pageable_device_local_memory::NAME)
+            && {
+                let mut pageable =
+                    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut pageable);
+                // SAFETY: the extension is advertised and both structures live
+                // across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features) };
+                pageable.pageable_device_local_memory == vk::TRUE
+            };
+        if pageable_memory {
+            enabled.push(ash::ext::pageable_device_local_memory::NAME.as_ptr());
+        }
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
         // not promoted even though the commands are. A 1.3 device drawing with
@@ -1002,6 +1074,8 @@ impl Gpu {
                 extended_dynamic_state,
                 dynamic_rendering,
                 dynamic_raster,
+                memory_priority,
+                pageable_memory,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1061,6 +1135,15 @@ impl Gpu {
             .map(|heap| heap.size)
             .sum::<u64>();
         let host_fallback_limit = memory::host_fallback_limit(device_local);
+        if pageable_memory {
+            #[static_init::dynamic]
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "rosemary: Metal: device-local memory is pageable; the driver may move idle allocations to system memory under pressure"
+                );
+            }
+        }
 
         Ok(Self {
             device,
@@ -1129,6 +1212,8 @@ impl Gpu {
             host_imported: std::sync::atomic::AtomicU64::new(0),
             host_fallback_live: AtomicU64::new(0),
             host_fallback_limit,
+            memory_priority,
+            pageable_memory,
             calibration,
         })
     }
