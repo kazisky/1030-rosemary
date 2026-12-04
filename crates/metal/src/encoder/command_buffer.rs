@@ -170,6 +170,26 @@ pub(super) unsafe extern "C" fn command_buffer_status(receiver: Id, _sel: Sel) -
         .get()
 }
 
+/// `MTLCommandBufferErrorDomain`.
+const MTL_COMMAND_BUFFER_ERROR_DOMAIN: &str = "MTLCommandBufferErrorDomain";
+
+/// `-[MTLCommandBuffer error]`: an autoreleased `NSError` naming why the
+/// command buffer failed, or nil while it has not.
+///
+/// A guest handed a nil resource or a failed submission usually stops with no
+/// reason of its own, so the failure reason is kept on the completion and
+/// handed back here rather than only written to the trace.
+pub(super) unsafe extern "C" fn command_buffer_error(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a command buffer of this crate's.
+    let Some((code, description)) = (unsafe { object::body::<CommandBuffer>(receiver) })
+        .completion
+        .error()
+    else {
+        return std::ptr::null_mut();
+    };
+    foundation::error::make(MTL_COMMAND_BUFFER_ERROR_DOMAIN, code, &description)
+}
+
 pub(super) unsafe extern "C" fn command_buffer_gpu_start_time(receiver: Id, _sel: Sel) -> f64 {
     unsafe { object::body::<CommandBuffer>(receiver) }
         .completion

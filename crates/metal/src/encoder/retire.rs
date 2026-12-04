@@ -77,14 +77,31 @@ impl CommandCompletion {
         self.changed.notify_all();
     }
 
-    pub(super) fn finish(&self, status: u64, gpu_times: Option<(f64, f64)>) {
+    pub(super) fn finish(
+        &self,
+        status: u64,
+        gpu_times: Option<(f64, f64)>,
+        error: Option<(i64, String)>,
+    ) {
         let mut state = self.state.lock().expect("Metal command state");
         if let Some((start, end)) = gpu_times {
             state.gpu_start_time = start;
             state.gpu_end_time = end;
         }
         state.status = status;
+        state.error = error;
         self.changed.notify_all();
+    }
+
+    /// The `MTLCommandBufferError` code and message, once this command buffer
+    /// has failed. Cloned rather than borrowed because the guest reads it
+    /// after the submission which installed it has gone.
+    pub(super) fn error(&self) -> Option<(i64, String)> {
+        self.state
+            .lock()
+            .expect("Metal command state")
+            .error
+            .clone()
     }
 
     pub(super) fn gpu_time(&self, end: bool) -> f64 {
@@ -109,6 +126,9 @@ pub(super) struct CommandState {
     status: u64,
     gpu_start_time: f64,
     gpu_end_time: f64,
+    /// Why the command buffer failed, in the shape `-[MTLCommandBuffer error]`
+    /// reports: an `MTLCommandBufferError` code and its description.
+    error: Option<(i64, String)>,
 }
 
 /// Everything whose lifetime is tied to one Vulkan submission.
@@ -269,8 +289,16 @@ impl Submission {
             command_buffer: self.command_buffer,
             fence: self.fence,
         });
-        self.completion
-            .finish(if result.is_ok() { 4 } else { 5 }, gpu_times);
+        let error = result.err();
+        let status = match error {
+            Some(_) => 5, // MTLCommandBufferStatusError
+            None => 4,    // MTLCommandBufferStatusCompleted
+        };
+        self.completion.finish(
+            status,
+            gpu_times,
+            error.map(|reason| (command_error_code(&reason), reason)),
+        );
         let object = self.object.as_id();
         for block in self.completed_handlers.drain(..) {
             // SAFETY: `objc_retainBlock` returned a live block, whose reference this
@@ -282,10 +310,64 @@ impl Submission {
     }
 }
 
+/// `MTLCommandBufferError` codes this runtime can attribute. Metal defines
+/// the rest, but a Vulkan submission only fails in these ways.
+const MTL_COMMAND_BUFFER_ERROR_INTERNAL: i64 = 1;
+const MTL_COMMAND_BUFFER_ERROR_TIMEOUT: i64 = 2;
+const MTL_COMMAND_BUFFER_ERROR_OUT_OF_MEMORY: i64 = 8;
+const MTL_COMMAND_BUFFER_ERROR_DEVICE_REMOVED: i64 = 11;
+
+/// The `MTLCommandBufferError` code for a Vulkan failure's message.
+///
+/// ash formats `vk::Result` with `Debug`, so the variant name is the only
+/// classification the message carries. Out-of-memory is the one worth naming
+/// precisely: a guest that checks it can retry at a smaller size, and a crash
+/// report that says so is the difference between a mystery and a budget.
+fn command_error_code(reason: &str) -> i64 {
+    if reason.contains("OUT_OF_DEVICE_MEMORY") || reason.contains("OUT_OF_HOST_MEMORY") {
+        MTL_COMMAND_BUFFER_ERROR_OUT_OF_MEMORY
+    } else if reason.contains("TIMEOUT") {
+        MTL_COMMAND_BUFFER_ERROR_TIMEOUT
+    } else if reason.contains("DEVICE_LOST") {
+        MTL_COMMAND_BUFFER_ERROR_DEVICE_REMOVED
+    } else {
+        MTL_COMMAND_BUFFER_ERROR_INTERNAL
+    }
+}
+
 pub(super) fn timestamp_delta(start: u64, end: u64, valid_bits: u32) -> u64 {
     let mask = match valid_bits {
         64.. => u64::MAX,
         bits => (1u64 << bits) - 1,
     };
     end.wrapping_sub(start) & mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vulkan_failure_names_its_command_buffer_error_code() {
+        assert_eq!(
+            command_error_code("vkQueueSubmit failed with ERROR_OUT_OF_DEVICE_MEMORY"),
+            MTL_COMMAND_BUFFER_ERROR_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            command_error_code("vkQueueSubmit failed with ERROR_OUT_OF_HOST_MEMORY"),
+            MTL_COMMAND_BUFFER_ERROR_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            command_error_code("vkWaitForFences failed with ERROR_TIMEOUT"),
+            MTL_COMMAND_BUFFER_ERROR_TIMEOUT
+        );
+        assert_eq!(
+            command_error_code("vkQueueSubmit failed with ERROR_DEVICE_LOST"),
+            MTL_COMMAND_BUFFER_ERROR_DEVICE_REMOVED
+        );
+        assert_eq!(
+            command_error_code("vkEndCommandBuffer failed with ERROR_UNKNOWN"),
+            MTL_COMMAND_BUFFER_ERROR_INTERNAL
+        );
+    }
 }
