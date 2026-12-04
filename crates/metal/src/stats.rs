@@ -197,7 +197,7 @@ pub fn tick() {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    eprintln!("rosemary: Metal: stats {line}");
+    crate::gpu::emit_line(&format!("rosemary: Metal: stats {line}"));
     report_memory();
     report_shader_cache();
 }
@@ -222,10 +222,10 @@ fn report_memory() {
     let rss = starnix::process::usage(starnix::process::me())
         .map(|usage| format!(" rss={}MiB", usage.resident_size >> 20))
         .unwrap_or_default();
-    eprintln!(
+    crate::gpu::emit_line(&format!(
         "rosemary: Metal: memory shared_buffers={}MiB{rss} {heaps}",
         crate::SHARED_BUFFER_BYTES.load(Ordering::Relaxed) >> 20,
-    );
+    ));
 }
 
 /// The on-disk shader cache, as totals rather than as a rate.
@@ -240,8 +240,8 @@ fn report_shader_cache() {
     if cache == metal_translate::cache::Stats::default() {
         return;
     }
-    eprintln!(
+    crate::gpu::emit_line(&format!(
         "rosemary: Metal: shader cache total hits={} misses={} writes={} errors={}",
         cache.hits, cache.misses, cache.writes, cache.errors
-    );
+    ));
 }

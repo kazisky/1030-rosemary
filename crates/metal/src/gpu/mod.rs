@@ -68,7 +68,8 @@ pub use memory::Fill;
 pub use placement::Placement;
 pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
-pub use trace::{milestone, report_once, trace, trace_once};
+pub(crate) use trace::emit_line;
+pub use trace::{milestone, report_once, set_log_sink, trace, trace_once};
 
 /// Whether the low-memory profile is on.
 ///

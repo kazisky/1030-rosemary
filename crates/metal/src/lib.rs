@@ -44,6 +44,7 @@ pub use exports::{
     CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCreateSystemDefaultDevice,
     data_symbols, names, provide, symbol,
 };
+pub use gpu::set_log_sink;
 
 struct Device {
     ordinal: u64,

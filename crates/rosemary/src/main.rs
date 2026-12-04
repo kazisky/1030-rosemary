@@ -49,6 +49,9 @@ fn run(
 ) -> ExitCode {
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
+    // Before `stats::start`, which may report from another thread, and before
+    // the fault handler can run, so every failure reaches the log.
+    rosemary::log::install(path);
     rosemary::stats::start();
 
     let engine = match choose(path, backend) {
@@ -103,10 +106,14 @@ fn run(
         // `exit` and re-enter the JIT. Compiling a region needs live
         // thread-locals (Cranelift's among them), so a handler whose code had
         // not yet been translated would panic instead of running.
-        Ok(status) => std::process::exit(status),
+        Ok(status) => {
+            rosemary::log::note(&format!("exit status {status}"));
+            std::process::exit(status)
+        }
         // A stop is a diagnostic, not a crash.
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
+            rosemary::log::note(&format!("stopped: {path}: {e}"));
             ExitCode::FAILURE
         }
     }

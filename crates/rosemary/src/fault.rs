@@ -1519,6 +1519,13 @@ impl Buffer {
         // not worth a retry loop inside a handler.
         unsafe {
             libc::write(2, self.bytes.as_ptr() as *const libc::c_void, self.used);
+            // The same report into the persistent log, when one is open. The
+            // file was opened with `O_APPEND`, so this lands at its end even if
+            // another thread is writing there too.
+            let log = crate::log::fault_fd();
+            if log >= 0 {
+                libc::write(log, self.bytes.as_ptr() as *const libc::c_void, self.used);
+            }
         }
         self.used = 0;
     }

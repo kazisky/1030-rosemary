@@ -38,6 +38,7 @@ pub mod iret;
 pub mod jit;
 pub mod jmpbuf;
 pub mod lldb;
+pub mod log;
 pub mod prelift;
 pub mod program;
 pub mod region;
