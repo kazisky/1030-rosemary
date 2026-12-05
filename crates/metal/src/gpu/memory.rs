@@ -329,13 +329,21 @@ pub(super) struct PooledImage {
 
 /// The bytes an image of this description is accounted as, for the pool's
 /// budget. Mip levels are ignored, so this is a lower bound; the pool limit
-/// is generous enough that the difference does not matter.
+/// is generous enough that the difference does not matter. Samples are not:
+/// a 4x multisample target holds four times the texels, and the per-image cap
+/// exists to keep one such target from filling the pool.
 fn image_pool_bytes(description: &ImageDescription) -> u64 {
+    let samples = u64::from(
+        sample_count(description.samples)
+            .unwrap_or(vk::SampleCountFlags::TYPE_1)
+            .as_raw(),
+    );
     u64::from(texel_size(description.format))
         .saturating_mul(u64::from(description.width.max(1)))
         .saturating_mul(u64::from(description.height.max(1)))
         .saturating_mul(u64::from(description.depth.max(1)))
         .saturating_mul(u64::from(description.layers.max(1)))
+        .saturating_mul(samples)
 }
 
 impl Gpu {
@@ -507,7 +515,11 @@ impl Gpu {
 
     /// Keep a retired attachment image for a later request of its shape.
     /// Returns it back when it cannot be pooled and must be destroyed.
-    fn pool_image(&self, image: GpuImage, description: &ImageDescription) -> Option<GpuImage> {
+    pub(super) fn pool_image(
+        &self,
+        image: GpuImage,
+        description: &ImageDescription,
+    ) -> Option<GpuImage> {
         if !attachment_reuse_candidate(description)
             || image.placement.is_some()
             || image.host_fallback_bytes > 0
@@ -540,7 +552,7 @@ impl Gpu {
     /// An image a deferred batch still names waits for that batch, as for
     /// [`Self::destroy_image`].
     pub(crate) fn recycle_image(&self, image: GpuImage, description: &ImageDescription) {
-        if let Some(image) = self.defer_destruction(image)
+        if let Some(image) = self.defer_pooled_destruction(image, *description)
             && let Some(image) = self.pool_image(image, description)
         {
             self.destroy_image_now(image);
@@ -959,6 +971,11 @@ impl Gpu {
         if shared.blocks + private.blocks + images.blocks == 0 && imported == 0 && fallback == 0 {
             return None;
         }
+        let pooled = {
+            let pool = self.image_pool.lock().expect("image pool");
+            let bytes: u64 = pool.iter().map(|pooled| pooled.bytes).sum();
+            format!("{}/{}MiB", pool.len(), bytes >> 20)
+        };
         let usage = |usage: Usage| {
             format!(
                 "{}/{}MiB/{}MiB/{}MiB/{}",
@@ -993,10 +1010,11 @@ impl Gpu {
             false => "",
         };
         Some(format!(
-            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} host_imported={}MiB host_fallback={}MiB/{}MiB{}{}",
+            "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} image_pool={} host_imported={}MiB host_fallback={}MiB/{}MiB{}{}",
             usage(shared),
             usage(private),
             usage(images),
+            pooled,
             imported >> 20,
             fallback >> 20,
             self.host_fallback_limit >> 20,
@@ -2445,5 +2463,96 @@ mod tests {
         assert_eq!(reused.image, handle, "the same image is handed back");
         assert_ne!(reused.view, vk::ImageView::null());
         gpu.destroy_image(reused);
+    }
+
+    /// A per-frame attachment is still named by the batch which laid it out
+    /// when the guest drops the texture, so it can only be pooled once that
+    /// batch has run. Pooling it at the drop instead would destroy it.
+    #[test]
+    fn an_attachment_named_by_a_batch_is_pooled_after_it_retires() {
+        if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+            return;
+        }
+        let Ok(adapters) = crate::vulkan::adapters() else {
+            return;
+        };
+        let Some(adapter) = adapters.first() else {
+            return;
+        };
+        let Ok(gpu) = adapter.gpu() else {
+            return;
+        };
+        let description = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::D16_UNORM,
+            width: 53,
+            height: 59,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: crate::gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        let image = gpu.create_image(&description).expect("a depth image");
+        let handle = image.image;
+        gpu.defer(|gpu, batch| {
+            batch.name(gpu, handle, None);
+            Ok::<(), String>(())
+        })
+        .expect("a batch naming the image");
+        gpu.recycle_image(image, &description);
+        assert!(
+            gpu.take_pooled_image(&description).is_none(),
+            "an image a batch still names is not pooled early"
+        );
+        gpu.wait_queue_idle();
+        gpu.retire_deferred();
+        let reused = gpu
+            .take_pooled_image(&description)
+            .expect("the image is pooled once its batch has run");
+        assert_eq!(reused.image, handle, "the same image comes back");
+        gpu.destroy_image(reused);
+    }
+
+    /// The report is how a run says whether the driver may page device-local
+    /// memory; the message printed at startup says the same thing, and the
+    /// two must not disagree.
+    #[test]
+    fn the_heap_report_names_pageable_memory() {
+        if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+            return;
+        }
+        let Ok(adapters) = crate::vulkan::adapters() else {
+            return;
+        };
+        let Some(adapter) = adapters.first() else {
+            return;
+        };
+        let Ok(gpu) = adapter.gpu() else {
+            return;
+        };
+        let description = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 4,
+            height: 4,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: crate::gpu::USAGE_SHADER_READ,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        let image = gpu.create_image(&description).expect("a small image");
+        let report = gpu.heap_report().expect("a report");
+        if gpu.pageable_memory {
+            assert!(report.contains("pageable=1"), "report: {report}");
+        }
+        gpu.destroy_image(image);
     }
 }

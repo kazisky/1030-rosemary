@@ -36,6 +36,9 @@ pub struct Batch {
     /// run is kept until it has.
     images: HashSet<vk::Image>,
     doomed: Vec<GpuImage>,
+    /// Attachments destroyed while this batch still names them, with the
+    /// description to pool them by once it has run.
+    doomed_pooled: Vec<(GpuImage, ImageDescription)>,
     /// Likewise the private buffers it names, and those destroyed since.
     buffers_named: HashSet<vk::Buffer>,
     doomed_buffers: Vec<GpuBuffer>,
@@ -238,6 +241,7 @@ impl Gpu {
             buffers: Vec::new(),
             images: HashSet::new(),
             doomed: Vec::new(),
+            doomed_pooled: Vec::new(),
             buffers_named: HashSet::new(),
             doomed_buffers: Vec::new(),
             written: HashMap::new(),
@@ -327,6 +331,7 @@ impl Gpu {
             chunks,
             buffers,
             doomed,
+            doomed_pooled,
             doomed_buffers,
             ..
         } = batch;
@@ -339,6 +344,11 @@ impl Gpu {
         }
         for image in doomed {
             self.destroy_image_now(image);
+        }
+        for (image, description) in doomed_pooled {
+            if let Some(image) = self.pool_image(image, &description) {
+                self.destroy_image_now(image);
+            }
         }
         for buffer in doomed_buffers {
             self.destroy_buffer_now(buffer);
@@ -372,6 +382,41 @@ impl Gpu {
         {
             Some(batch) => {
                 batch.doomed.push(image);
+                None
+            }
+            None => Some(image),
+        }
+    }
+
+    /// As [`Gpu::defer_destruction`], for an attachment which is pooled once
+    /// the batch naming it has run. A batch which has not is exactly why a
+    /// per-frame attachment is retired: the image is still in flight when the
+    /// texture goes, so it must keep its description to be pooled later.
+    pub(super) fn defer_pooled_destruction(
+        &self,
+        image: GpuImage,
+        description: ImageDescription,
+    ) -> Option<GpuImage> {
+        self.retire_deferred();
+        {
+            let mut pending = self.deferred.pending.lock().expect("deferred transfers");
+            if let Some(batch) = pending
+                .as_mut()
+                .filter(|batch| batch.images.contains(&image.image))
+            {
+                batch.doomed_pooled.push((image, description));
+                drop(pending);
+                self.flush_deferred_now();
+                return None;
+            }
+        }
+        let mut in_flight = self.deferred.in_flight.lock().expect("deferred transfers");
+        match in_flight
+            .iter_mut()
+            .find(|batch| batch.images.contains(&image.image))
+        {
+            Some(batch) => {
+                batch.doomed_pooled.push((image, description));
                 None
             }
             None => Some(image),

@@ -240,6 +240,7 @@ pub(crate) fn new_internal_attachment(
     }
     // SAFETY: the texture this function just made.
     crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
+    crate::stats::count(crate::stats::Counter::TexturesCreated);
     Ok(texture)
 }
 
@@ -279,6 +280,7 @@ pub(crate) fn new_texture_in(
     if !texture.is_null() {
         // SAFETY: the texture this call just made.
         crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
+        crate::stats::count(crate::stats::Counter::TexturesCreated);
     }
     texture
 }
