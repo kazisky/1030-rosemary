@@ -20,6 +20,7 @@ use ash::{Device, Entry, Instance, vk};
 use static_init::dynamic;
 
 use crate::heap::{Allocation, BlockSizing, Heap, Usage};
+use memory::PooledImage;
 
 pub(crate) use format::sample_count;
 pub use format::{
@@ -273,6 +274,11 @@ pub struct Gpu {
     /// Retired host-visible buffers, by the size class their Vulkan buffer
     /// was made at, for the next request no larger than that class.
     buffer_pool: Mutex<Vec<GpuBuffer>>,
+    /// Retired attachment images, by the descriptor they were made for. A
+    /// guest which creates and destroys identical depth and multisample
+    /// textures every frame would otherwise pay for a fresh allocation each
+    /// time.
+    image_pool: Mutex<Vec<PooledImage>>,
     /// When the pools above are next checked for idle buffers.
     staging_trim_due: Mutex<std::time::Instant>,
     /// `VK_KHR_push_descriptor`, where advertised, and the descriptor limit
@@ -1195,6 +1201,7 @@ impl Gpu {
             upload_chunks: Mutex::new(Vec::new()),
             staging_buffers: Mutex::new(Vec::new()),
             buffer_pool: Mutex::new(Vec::new()),
+            image_pool: Mutex::new(Vec::new()),
             staging_trim_due: Mutex::new(std::time::Instant::now()),
             push_descriptor_api,
             max_push_descriptors,
@@ -1454,6 +1461,7 @@ impl GpuImage {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ImageDescription {
     pub image_type: vk::ImageType,
     pub view_type: vk::ImageViewType,

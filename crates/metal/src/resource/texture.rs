@@ -17,6 +17,10 @@ pub(crate) struct Texture {
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
     buffer: Id,
+    /// The Vulkan description the image was made from, when this texture owns
+    /// it and it may be kept for reuse. `None` for a view, a buffer's texture
+    /// or a drawable, whose image belongs to someone else.
+    pool_description: Option<ImageDescription>,
 }
 
 impl Texture {
@@ -166,7 +170,10 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     let image = std::mem::replace(&mut texture.image, GpuImage::none());
     if !leaking() {
         if texture.parent.is_null() {
-            texture.gpu.destroy_image(image);
+            match texture.pool_description {
+                Some(description) => texture.gpu.recycle_image(image, &description),
+                None => texture.gpu.destroy_image(image),
+            }
         } else {
             texture.gpu.destroy_view(image);
         }
@@ -189,7 +196,7 @@ pub(crate) fn new_internal_attachment(
     width: u32,
     height: u32,
 ) -> Result<Id, String> {
-    let image = gpu.create_image(&ImageDescription {
+    let description = ImageDescription {
         image_type: vk::ImageType::TYPE_2D,
         view_type: vk::ImageViewType::TYPE_2D,
         format,
@@ -202,7 +209,8 @@ pub(crate) fn new_internal_attachment(
         usage: gpu::USAGE_RENDER_TARGET,
         cube: false,
         components: vk::ComponentMapping::default(),
-    })?;
+    };
+    let image = gpu.create_image(&description)?;
     let texture = object::make(
         c"RosemaryMTLTexture",
         Texture {
@@ -224,6 +232,7 @@ pub(crate) fn new_internal_attachment(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            pool_description: Some(description),
         },
     );
     if texture.is_null() {
@@ -264,6 +273,7 @@ pub(crate) fn new_texture_in(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            pool_description: Some(description),
         },
     );
     if !texture.is_null() {
@@ -326,6 +336,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            pool_description: None,
         },
     )
 }
@@ -1072,6 +1083,7 @@ fn texture_view(
             attachment_views: Mutex::default(),
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
+            pool_description: None,
         },
     )
 }
@@ -1170,6 +1182,7 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
             attachment_views: Mutex::default(),
             texel_view,
             buffer: objc::arc::retain(receiver),
+            pool_description: None,
         },
     )
 }

@@ -216,6 +216,128 @@ fn buffer_pool_limit() -> usize {
     }
 }
 
+/// How many attachment images are kept for reuse. Enough for a depth and a
+/// multisample colour buffer at a few sizes; under the low-memory profile
+/// fewer, so the pool gives memory back sooner.
+const IMAGE_POOL_LIMIT: usize = 8;
+const IMAGE_POOL_LIMIT_LOW: usize = 4;
+/// The most attachment memory kept for reuse.
+const IMAGE_POOL_BYTES: u64 = 256 << 20;
+const IMAGE_POOL_BYTES_LOW: u64 = 96 << 20;
+/// The largest single image kept for reuse. A 4K depth buffer fits under the
+/// low-memory limit; a huge multisample target does not, and is destroyed
+/// rather than held on a card which cannot spare it.
+const IMAGE_POOL_IMAGE_BYTES: u64 = 160 << 20;
+const IMAGE_POOL_IMAGE_BYTES_LOW: u64 = 64 << 20;
+
+fn image_pool_limit() -> usize {
+    match low_memory() {
+        true => IMAGE_POOL_LIMIT_LOW,
+        false => IMAGE_POOL_LIMIT,
+    }
+}
+
+fn image_pool_bytes_limit() -> u64 {
+    match low_memory() {
+        true => IMAGE_POOL_BYTES_LOW,
+        false => IMAGE_POOL_BYTES,
+    }
+}
+
+fn image_pool_image_bytes_limit() -> u64 {
+    match low_memory() {
+        true => IMAGE_POOL_IMAGE_BYTES_LOW,
+        false => IMAGE_POOL_IMAGE_BYTES,
+    }
+}
+
+/// What an image must be to be worth keeping: a depth/stencil or multisample
+/// attachment, which guests commonly create and destroy with every frame.
+/// Sampled colour images are not pooled, since a guest usually keeps those.
+fn attachment_reuse_candidate(description: &ImageDescription) -> bool {
+    let aspect = aspect_of(description.format);
+    aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+        || description.samples > 1
+}
+
+/// The parts of an image description which decide whether a pooled image can
+/// stand in for a new one. `usage` is the Metal usage, since that is what the
+/// view and the image were made from.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ImagePoolKey {
+    image_type: vk::ImageType,
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    depth: u32,
+    levels: u32,
+    layers: u32,
+    samples: u64,
+    usage: u64,
+    vk_usage: vk::ImageUsageFlags,
+    cube: bool,
+    components: [i32; 4],
+}
+
+impl ImagePoolKey {
+    fn of(description: &ImageDescription) -> Self {
+        Self {
+            image_type: description.image_type,
+            view_type: description.view_type,
+            format: description.format,
+            width: description.width.max(1),
+            height: description.height.max(1),
+            depth: description.depth.max(1),
+            levels: description.levels.max(1),
+            layers: description.layers.max(1),
+            samples: description.samples,
+            usage: description.usage,
+            vk_usage: Gpu::image_usage(description),
+            cube: description.cube,
+            components: [
+                description.components.r.as_raw(),
+                description.components.g.as_raw(),
+                description.components.b.as_raw(),
+                description.components.a.as_raw(),
+            ],
+        }
+    }
+
+    /// Whether `image` is the image this key was made for, in the fields a
+    /// pooled image must agree on.
+    fn matches(&self, image: &GpuImage) -> bool {
+        image.image != vk::Image::null()
+            && image.view != vk::ImageView::null()
+            && image.format == self.format
+            && image.width == self.width
+            && image.height == self.height
+            && image.depth == self.depth
+            && image.levels == self.levels
+            && image.layers == self.layers
+            && image.samples == sample_count(self.samples).unwrap_or(vk::SampleCountFlags::TYPE_1)
+            && image.usage == self.vk_usage
+    }
+}
+
+/// A retired attachment image, and the memory its key accounts for.
+pub(super) struct PooledImage {
+    key: ImagePoolKey,
+    image: GpuImage,
+    bytes: u64,
+}
+
+/// The bytes an image of this description is accounted as, for the pool's
+/// budget. Mip levels are ignored, so this is a lower bound; the pool limit
+/// is generous enough that the difference does not matter.
+fn image_pool_bytes(description: &ImageDescription) -> u64 {
+    u64::from(texel_size(description.format))
+        .saturating_mul(u64::from(description.width.max(1)))
+        .saturating_mul(u64::from(description.height.max(1)))
+        .saturating_mul(u64::from(description.depth.max(1)))
+        .saturating_mul(u64::from(description.layers.max(1)))
+}
+
 impl Gpu {
     /// Try `attempt`; if it fails, give back idle memory and try once more.
     fn with_reclaim<T>(&self, attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
@@ -368,12 +490,85 @@ impl Gpu {
         bytes
     }
 
+    /// A retired attachment image of `description`'s shape, if one is pooled.
+    /// Its contents are undefined, as a fresh image's would be, so the caller
+    /// must zero it before anything reads it.
+    pub(super) fn take_pooled_image(&self, description: &ImageDescription) -> Option<GpuImage> {
+        if !attachment_reuse_candidate(description) {
+            return None;
+        }
+        let key = ImagePoolKey::of(description);
+        let mut pool = self.image_pool.lock().expect("image pool");
+        let index = pool.iter().position(|pooled| pooled.key == key)?;
+        let pooled = pool.swap_remove(index);
+        crate::stats::count(crate::stats::Counter::ImagesReused);
+        Some(pooled.image)
+    }
+
+    /// Keep a retired attachment image for a later request of its shape.
+    /// Returns it back when it cannot be pooled and must be destroyed.
+    fn pool_image(&self, image: GpuImage, description: &ImageDescription) -> Option<GpuImage> {
+        if !attachment_reuse_candidate(description)
+            || image.placement.is_some()
+            || image.host_fallback_bytes > 0
+            || image.image == vk::Image::null()
+            || image.view == vk::ImageView::null()
+        {
+            return Some(image);
+        }
+        let key = ImagePoolKey::of(description);
+        if !key.matches(&image) {
+            return Some(image);
+        }
+        let bytes = image_pool_bytes(description);
+        if bytes > image_pool_image_bytes_limit() {
+            return Some(image);
+        }
+        let mut pool = self.image_pool.lock().expect("image pool");
+        let held: u64 = pool.iter().map(|pooled| pooled.bytes).sum();
+        let room = pool.len() < image_pool_limit()
+            && held.saturating_add(bytes) <= image_pool_bytes_limit();
+        if !room {
+            return Some(image);
+        }
+        pool.push(PooledImage { key, image, bytes });
+        None
+    }
+
+    /// Destroy an image a texture no longer holds, keeping it for reuse when
+    /// it is an attachment of a shape the guest is likely to ask for again.
+    /// An image a deferred batch still names waits for that batch, as for
+    /// [`Self::destroy_image`].
+    pub(crate) fn recycle_image(&self, image: GpuImage, description: &ImageDescription) {
+        if let Some(image) = self.defer_destruction(image)
+            && let Some(image) = self.pool_image(image, description)
+        {
+            self.destroy_image_now(image);
+        }
+    }
+
+    /// Give back every pooled image. The caller must be reclaiming, since a
+    /// steady program is better served by reusing them.
+    fn trim_image_pool(&self) -> u64 {
+        let images = {
+            let mut pool = self.image_pool.lock().expect("image pool");
+            std::mem::take(&mut *pool)
+        };
+        let mut bytes = 0;
+        for pooled in images {
+            bytes += pooled.bytes;
+            self.destroy_image_now(pooled.image);
+        }
+        bytes
+    }
+
     /// Release every block and pooled buffer no resource is using. Returns
     /// the bytes given back, which is zero when nothing was idle.
     pub(super) fn reclaim_device_memory(&self) -> u64 {
-        // Retired buffers first: their ranges must be free before a heap can
+        // Retired resources first: their ranges must be free before a heap can
         // give an empty block back.
         let mut bytes = self.trim_buffer_pool();
+        bytes += self.trim_image_pool();
         for heap in [self.buffers.get(), self.private_buffers.get()]
             .into_iter()
             .flatten()
@@ -1087,17 +1282,10 @@ impl Gpu {
         Ok(requirements)
     }
 
-    /// An unbound image for `description`, and the usage it was made with.
-    fn new_image(
-        &self,
-        description: &ImageDescription,
-    ) -> Result<(vk::Image, vk::ImageUsageFlags), String> {
-        let samples = sample_count(description.samples).ok_or_else(|| {
-            format!(
-                "texture has invalid Metal sample count {}",
-                description.samples
-            )
-        })?;
+    /// The Vulkan uses an image of this description is made with. A view and
+    /// the image it sees must agree on it, so a pooled image is only reused
+    /// for a description which derives the same uses.
+    fn image_usage(description: &ImageDescription) -> vk::ImageUsageFlags {
         let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         if description.usage & USAGE_SHADER_READ != 0 {
             usage |= vk::ImageUsageFlags::SAMPLED;
@@ -1120,6 +1308,21 @@ impl Gpu {
         if description.usage == 0 {
             usage |= vk::ImageUsageFlags::SAMPLED;
         }
+        usage
+    }
+
+    /// An unbound image for `description`, and the usage it was made with.
+    fn new_image(
+        &self,
+        description: &ImageDescription,
+    ) -> Result<(vk::Image, vk::ImageUsageFlags), String> {
+        let samples = sample_count(description.samples).ok_or_else(|| {
+            format!(
+                "texture has invalid Metal sample count {}",
+                description.samples
+            )
+        })?;
+        let usage = Self::image_usage(description);
         let mut flags = vk::ImageCreateFlags::empty();
         if description.cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
@@ -1190,6 +1393,31 @@ impl Gpu {
                 description.samples
             )
         })?;
+        if placed.is_none()
+            && let Some(image) = self.take_pooled_image(description)
+        {
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: image.aspect,
+                base_mip_level: 0,
+                level_count: image.levels,
+                base_array_layer: 0,
+                layer_count: image.layers,
+            };
+            let handle = image.image;
+            // A pooled image still holds the last frame's attachment; Metal
+            // promises a new texture reads as zeros.
+            let zeroed = self.defer(|gpu, batch| {
+                gpu.zero_image(batch, handle, description, range, None);
+                Ok(())
+            });
+            return match zeroed {
+                Ok(()) => Ok(image),
+                Err(reason) => {
+                    self.destroy_image_now(image);
+                    Err(reason)
+                }
+            };
+        }
         let (image, usage) = self.new_image(description)?;
         // Everything below can fail; the guards unwind what has been made so
         // far, and only the last statement of the function takes them.
@@ -2143,5 +2371,79 @@ mod tests {
                 assert_eq!(covered, height, "level {level}, layer {layer}");
             }
         }
+    }
+
+    #[test]
+    fn only_depth_and_multisample_images_are_pooled() {
+        let color = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 64,
+            height: 64,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: crate::gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        assert!(
+            !attachment_reuse_candidate(&color),
+            "a plain colour target is not pooled"
+        );
+        let multisample = ImageDescription {
+            samples: 4,
+            ..color
+        };
+        assert!(attachment_reuse_candidate(&multisample));
+        let depth = ImageDescription {
+            format: vk::Format::D32_SFLOAT,
+            ..color
+        };
+        assert!(attachment_reuse_candidate(&depth));
+    }
+
+    #[test]
+    fn a_retired_depth_attachment_is_handed_back_unchanged() {
+        if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+            return;
+        }
+        let Ok(adapters) = crate::vulkan::adapters() else {
+            return;
+        };
+        let Some(adapter) = adapters.first() else {
+            return;
+        };
+        let Ok(gpu) = adapter.gpu() else {
+            return;
+        };
+        let description = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::D16_UNORM,
+            width: 37,
+            height: 41,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: crate::gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        let image = gpu.create_image(&description).expect("a depth image");
+        let handle = image.image;
+        assert!(
+            gpu.pool_image(image, &description).is_none(),
+            "the depth image is pooled"
+        );
+        let reused = gpu
+            .take_pooled_image(&description)
+            .expect("the image comes back");
+        assert_eq!(reused.image, handle, "the same image is handed back");
+        assert_ne!(reused.view, vk::ImageView::null());
+        gpu.destroy_image(reused);
     }
 }

@@ -25,6 +25,7 @@ counters!(
     PushDescriptorWrites = "push_descriptor_writes",
     BuffersCreated = "buffers_created",
     BuffersReused = "buffers_reused",
+    ImagesReused = "images_reused",
     BufferBytes = "buffer_bytes",
     SetBytesCalls = "set_bytes_calls",
     SetBytesBytes = "set_bytes_bytes",
