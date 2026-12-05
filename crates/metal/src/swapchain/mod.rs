@@ -18,6 +18,7 @@ use ash::vk;
 use vk::Handle;
 
 use crate::gpu::{self, Gpu, GpuImage, ImageDescription};
+use crate::stats::Counter;
 
 // Shared by the retained scene and CPU-store pools: their independent soft
 // limits cannot guarantee a hard aggregate when both own images for a window.
@@ -61,6 +62,7 @@ impl GpuCharge {
     pub(crate) fn reserve(window: usize, bytes: u64) -> Result<Self, String> {
         let budget_limit = window_gpu_payload_budget();
         if bytes == 0 || bytes > budget_limit {
+            crate::stats::count(Counter::WindowGpuChargeRefused);
             return Err("invalid or over-budget GPU payload allocation".into());
         }
         let budget = {
@@ -87,9 +89,24 @@ impl GpuCharge {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used <= budget_limit - bytes).then_some(used + bytes)
             })
-            .map_err(|_| "per-window compositor GPU payload budget exhausted".to_owned())?;
+            .map_err(|_| {
+                crate::stats::count(Counter::WindowGpuChargeRefused);
+                "per-window compositor GPU payload budget exhausted".to_owned()
+            })?;
         Ok(Self { budget, bytes })
     }
+}
+
+/// Count a budget refusal the scene could survive by trying again once a
+/// fence retires, which is the cost of a budget which is merely tight.
+fn budget_deferred() {
+    crate::stats::count(Counter::SceneBudgetDeferred);
+}
+
+/// Count a refusal the committed scene can never fit under, which is the cost
+/// of a budget which is too small.
+fn budget_exhausted() {
+    crate::stats::count(Counter::SceneBudgetExhausted);
 }
 
 fn window_gpu_capacity_available(window: usize, incoming: u64) -> bool {
@@ -107,10 +124,42 @@ fn window_gpu_capacity_available(window: usize, incoming: u64) -> bool {
     held <= budget_limit - incoming
 }
 
+/// The per-window compositor budget, what every live window holds against it,
+/// and how many windows are charged, for the memory report. A budget which is
+/// permanently saturated is the difference between a missing layer and a
+/// refusal, so it is worth seeing next to the heap totals.
+pub(crate) fn window_gpu_budget_usage() -> (u64, u64, usize) {
+    let limit = window_gpu_payload_budget();
+    let registry = WINDOW_GPU_BUDGETS
+        .lock()
+        .expect("window GPU budget registry");
+    let mut held = 0;
+    let mut windows = 0;
+    for entry in registry.values() {
+        if let Some(budget) = entry.upgrade() {
+            held += budget.held.load(Ordering::Acquire);
+            windows += 1;
+        }
+    }
+    (limit, held, windows)
+}
+
 impl Drop for GpuCharge {
     fn drop(&mut self) {
         self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_budget_report_counts_live_windows_and_held_bytes() {
+    const WINDOW: usize = 0x5EED_B0D6;
+    let charge = GpuCharge::reserve(WINDOW, 1 << 20).unwrap();
+    let (limit, held, windows) = window_gpu_budget_usage();
+    assert_eq!(limit, window_gpu_payload_budget());
+    assert!(held >= 1 << 20, "a live charge is reported");
+    assert!(windows >= 1, "a live window is reported");
+    drop(charge);
 }
 
 #[cfg(test)]
@@ -2576,11 +2625,12 @@ fn stage_tiled_native_source(
     if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
         state.shed_scene_spares();
         if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
-            return if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
-                Ok(None)
-            } else {
-                Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into())
-            };
+            if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
+                budget_deferred();
+                return Ok(None);
+            }
+            budget_exhausted();
+            return Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into());
         }
     }
     if !window_gpu_capacity_available(layer.frame.window, incoming) {
@@ -2596,8 +2646,10 @@ fn stage_tiled_native_source(
         if state.atomic_transition_gpu_floor()
             > window_gpu_payload_budget().saturating_sub(incoming)
         {
+            budget_exhausted();
             return Err("native AppKit atomic GPU transition peak exhausted".into());
         }
+        budget_deferred();
         return Ok(None);
     }
     let gpu = state.gpu;
@@ -2901,11 +2953,13 @@ fn stage_native_scene_source_effective(
             // impossible native revision never spins the GPU presentation
             // worker in a 10-ms retry loop.
             if scene::fits_scene_budget(state.projected_committed_scene_bytes(), scratch_bytes) {
+                budget_deferred();
                 return Ok(None);
             }
             // Only a committed, non-evictable footprint is a hard failure.
             // A temporarily pinned generation must never poison importer
             // capability for the next attempt after GPU fence retirement.
+            budget_exhausted();
             return Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into());
         }
     }
@@ -2927,8 +2981,10 @@ fn stage_native_scene_source_effective(
         if state.atomic_transition_gpu_floor()
             > window_gpu_payload_budget().saturating_sub(scratch_bytes)
         {
+            budget_exhausted();
             return Err("native AppKit atomic GPU transition peak exhausted".into());
         }
+        budget_deferred();
         return Ok(None);
     }
     #[cfg(test)]
@@ -3826,6 +3882,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                             if refused_revisions.insert(layer.id, (revision, committed))
                                 != Some((revision, committed))
                             {
+                                crate::stats::count(Counter::NativeSourceRefused);
                                 #[cfg(test)]
                                 if reason.contains("budget") || reason.contains("peak") {
                                     NATIVE_HARD_BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed);

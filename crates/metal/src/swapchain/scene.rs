@@ -1349,6 +1349,7 @@ impl Swapchain {
     // Optional CPU bases count toward scene and physical budgets, so evict
     // them on actual allocation pressure, not at every worker transaction.
     pub(super) fn shed_scene_spares(&mut self) {
+        crate::stats::count(crate::stats::Counter::SceneSparesShed);
         self.native_cpu_bases.clear();
         self.shed_scene_snapshot_spares();
     }

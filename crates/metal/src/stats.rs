@@ -83,6 +83,11 @@ counters!(
     HandlerQueueMicros = "completion_handler_queue_micros",
     HandlerQueuePeakMicros = "completion_handler_queue_micros_peak",
     HandlerRunMicros = "completion_handler_run_micros",
+    WindowGpuChargeRefused = "window_gpu_charge_refused",
+    SceneBudgetDeferred = "scene_budget_deferred",
+    SceneBudgetExhausted = "scene_budget_exhausted",
+    SceneSparesShed = "scene_spares_shed",
+    NativeSourceRefused = "native_source_refused",
 );
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -226,6 +231,14 @@ fn report_memory() {
         "rosemary: Metal: memory shared_buffers={}MiB{rss} {heaps}",
         crate::SHARED_BUFFER_BYTES.load(Ordering::Relaxed) >> 20,
     ));
+    let (limit, held, windows) = crate::swapchain::window_gpu_budget_usage();
+    if windows > 0 {
+        crate::gpu::emit_line(&format!(
+            "rosemary: Metal: compositor window_gpu={}MiB/{}MiB windows={windows}",
+            held >> 20,
+            limit >> 20,
+        ));
+    }
 }
 
 /// The on-disk shader cache, as totals rather than as a rate.
