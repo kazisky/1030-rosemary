@@ -783,24 +783,24 @@ impl CodeCache {
         program: &Program<M>,
         pc: u64,
     ) -> Option<Arc<Translation>> {
-        let tiered = self.tiered.load(Ordering::Relaxed);
         let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
-        let (part, region) = cached
-            .iter()
-            // Provisional code runs only where something will upgrade it.
-            .filter(|part| part.tier == Tier::Final || tiered)
-            .find_map(|part| {
-                // The thread mapping cold parts in the background was not forked.
-                if crate::fork::in_child() && !part.code_mapped() {
-                    let _ = part.map_code();
-                }
-                let index = part.claim(pc)?;
-                Some((part, part.region(&self.config, index)?))
-            })?;
+        let (part, region) = cached.iter().find_map(|part| {
+            // The thread mapping cold parts in the background was not forked.
+            if crate::fork::in_child() && !part.code_mapped() {
+                let _ = part.map_code();
+            }
+            let index = part.claim(pc)?;
+            Some((part, part.region(&self.config, index)?))
+        })?;
         let cold = !part.hot;
         let translation = region.translation;
+        // `covered` is in lift-time addresses; the code runs `moved` from there.
         let start = translation.covered.iter().map(|r| r.start).min()?;
         let end = translation.covered.iter().map(|r| r.end).max()?;
+        let (start, end) = (
+            start.wrapping_add(part.moved()),
+            end.wrapping_add(part.moved()),
+        );
         crate::fault::placed(
             translation.entry as usize as u64,
             translation.link_target as usize as u64,
@@ -826,7 +826,6 @@ impl CodeCache {
         if crate::shims::vmmap::tracing() {
             eprintln!("rosemary: aot: published {pc:#x}");
         }
-        let provisional = part.tier == Tier::Provisional;
         drop(cached);
         if cold {
             // Code that ran is what the next build compiles first and fully; code the
@@ -837,9 +836,6 @@ impl CodeCache {
         let mut published = self.write();
         let (translation, unreachable) = published.cache.insert_displacing(translation);
         published.retained.push(Arc::clone(&translation));
-        if provisional {
-            published.provisional.insert(pc);
-        }
         self.inserts.fetch_add(1, Ordering::Release);
         self.index
             .publish(&translation.resume_points, Arc::as_ptr(&translation));
