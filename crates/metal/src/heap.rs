@@ -14,6 +14,11 @@ const MAX_BLOCK: u64 = 256 << 20;
 const MIN_SCALED_BLOCK: u64 = 4 << 20;
 const MAX_SCALED_BLOCK: u64 = 64 << 20;
 const LOW_MEMORY_BLOCK: u64 = 16 << 20;
+/// Images above this size get a block of exactly their size under the
+/// low-memory profile. A class block would hold one large image and leave a
+/// hole too small for another request of its size, which fragmented a 2 GiB
+/// card's image heap even while hundreds of MiB were free.
+const LOW_MEMORY_IMAGE_BLOCK: u64 = 4 << 20;
 
 /// Image blocks are rounded up to one of these, so a 2 MiB texture does not
 /// take a 16 MiB block with a remainder no 16 MiB request can use.
@@ -61,11 +66,12 @@ fn default_block(capacity: u64) -> u64 {
 }
 
 /// The largest image block class a heap may use: the explicit override, or the
-/// profile's ceiling. A request above it gets a block of its own, so a small
-/// card never rounds a texture up into a 64 MiB block it cannot spare.
+/// profile's ceiling. A request above it gets a block of exactly its size, so
+/// a small card neither rounds a texture up into a block it cannot spare nor
+/// leaves a large hole in a shared one.
 fn image_block_ceiling(low_memory: bool) -> u64 {
     block_override().unwrap_or(match low_memory {
-        true => LOW_MEMORY_BLOCK,
+        true => LOW_MEMORY_IMAGE_BLOCK,
         false => MAX_SCALED_BLOCK,
     })
 }
@@ -642,12 +648,13 @@ mod tests {
 
     #[test]
     fn an_image_ceiling_turns_larger_requests_into_dedicated_blocks() {
-        // The low-memory profile stops at 16 MiB, so a 32 MiB texture gets a
-        // block of exactly its size rather than a 64 MiB one with 32 MiB to
-        // waste.
-        let ceiling = LOW_MEMORY_BLOCK;
-        assert_eq!(image_block_class(8 << 20, ceiling), Some(16 << 20));
-        assert_eq!(image_block_class(16 << 20, ceiling), Some(16 << 20));
+        // The low-memory profile stops at 4 MiB, so a 5 MiB texture gets a
+        // block of exactly its size instead of a 16 MiB one with 11 MiB left
+        // as a hole no other 5 MiB request can use.
+        let ceiling = LOW_MEMORY_IMAGE_BLOCK;
+        assert_eq!(image_block_class(4 << 20, ceiling), Some(4 << 20));
+        assert_eq!(image_block_class((4 << 20) + 1, ceiling), None);
+        assert_eq!(image_block_class(8 << 20, ceiling), None);
         assert_eq!(image_block_class(32 << 20, ceiling), None);
         // An explicit override is a ceiling too, and may be below every class.
         assert_eq!(image_block_class(1 << 20, 1 << 20), Some(1 << 20));
