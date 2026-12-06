@@ -327,6 +327,24 @@ pub(super) struct PooledImage {
     bytes: u64,
 }
 
+/// Drop the oldest pooled images until one of `bytes` fits under both limits,
+/// answering the images the caller must destroy.
+fn evict_for(
+    pool: &mut Vec<PooledImage>,
+    bytes: u64,
+    limit: usize,
+    bytes_limit: u64,
+) -> Vec<GpuImage> {
+    let mut held: u64 = pool.iter().map(|pooled| pooled.bytes).sum();
+    let mut evicted = Vec::new();
+    while !pool.is_empty() && (pool.len() >= limit || held.saturating_add(bytes) > bytes_limit) {
+        let oldest = pool.remove(0);
+        held = held.saturating_sub(oldest.bytes);
+        evicted.push(oldest.image);
+    }
+    evicted
+}
+
 /// The bytes an image of this description is accounted as, for the pool's
 /// budget. Mip levels are ignored, so this is a lower bound; the pool limit
 /// is generous enough that the difference does not matter. Samples are not:
@@ -533,17 +551,27 @@ impl Gpu {
             return Some(image);
         }
         let bytes = image_pool_bytes(description);
-        if bytes > image_pool_image_bytes_limit() {
+        if bytes > image_pool_image_bytes_limit() || bytes > image_pool_bytes_limit() {
             return Some(image);
         }
-        let mut pool = self.image_pool.lock().expect("image pool");
-        let held: u64 = pool.iter().map(|pooled| pooled.bytes).sum();
-        let room = pool.len() < image_pool_limit()
-            && held.saturating_add(bytes) <= image_pool_bytes_limit();
-        if !room {
-            return Some(image);
+        // The pool keeps the shapes most recently asked for. A full pool which
+        // refused every new shape would stay full of one-off startup
+        // attachments and never capture the attachment the guest churns, so
+        // the oldest entry gives way instead.
+        let evicted = {
+            let mut pool = self.image_pool.lock().expect("image pool");
+            let evicted = evict_for(
+                &mut pool,
+                bytes,
+                image_pool_limit(),
+                image_pool_bytes_limit(),
+            );
+            pool.push(PooledImage { key, image, bytes });
+            evicted
+        };
+        for image in evicted {
+            self.destroy_image_now(image);
         }
-        pool.push(PooledImage { key, image, bytes });
         None
     }
 
@@ -1007,7 +1035,7 @@ impl Gpu {
         });
         let pageable = match self.pageable_memory {
             true => " pageable=1",
-            false => "",
+            false => " pageable=0",
         };
         Some(format!(
             "shared_heap(blocks/held/free/largest/failed)={} private_heap={} image_heap={} image_pool={} host_imported={}MiB host_fallback={}MiB/{}MiB{}{}",
@@ -2391,6 +2419,46 @@ mod tests {
         }
     }
 
+    fn pooled(bytes: u64, width: u32) -> PooledImage {
+        let description = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::D16_UNORM,
+            width,
+            height: width,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: crate::gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        PooledImage {
+            key: ImagePoolKey::of(&description),
+            image: GpuImage::none(),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn a_full_pool_gives_way_to_a_new_shape() {
+        let mut pool = vec![pooled(2 << 20, 8), pooled(2 << 20, 16), pooled(2 << 20, 24)];
+        let evicted = evict_for(&mut pool, 2 << 20, 3, 96 << 20);
+        assert_eq!(evicted.len(), 1, "the count limit evicts the oldest");
+        pool.push(pooled(2 << 20, 32));
+        assert_eq!(pool.len(), 3, "the new shape takes its place");
+
+        let mut pool = vec![pooled(40 << 20, 8), pooled(40 << 20, 16)];
+        let evicted = evict_for(&mut pool, 40 << 20, 8, 96 << 20);
+        assert_eq!(evicted.len(), 1, "the byte limit evicts too");
+        pool.push(pooled(40 << 20, 24));
+        assert!(
+            pool.iter().map(|pooled| pooled.bytes).sum::<u64>() <= 96 << 20,
+            "the new shape fits after eviction"
+        );
+    }
+
     #[test]
     fn only_depth_and_multisample_images_are_pooled() {
         let color = ImageDescription {
@@ -2550,9 +2618,11 @@ mod tests {
         };
         let image = gpu.create_image(&description).expect("a small image");
         let report = gpu.heap_report().expect("a report");
-        if gpu.pageable_memory {
-            assert!(report.contains("pageable=1"), "report: {report}");
-        }
+        let pageable = match gpu.pageable_memory {
+            true => "pageable=1",
+            false => "pageable=0",
+        };
+        assert!(report.contains(pageable), "report: {report}");
         gpu.destroy_image(image);
     }
 }

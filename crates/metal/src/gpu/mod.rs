@@ -1143,13 +1143,15 @@ impl Gpu {
             .sum::<u64>();
         let host_fallback_limit = memory::host_fallback_limit(device_local);
         if pageable_memory {
-            #[static_init::dynamic]
-            static NOTED: AtomicBool = AtomicBool::new(false);
-            if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "rosemary: Metal: device-local memory is pageable; the driver may move idle allocations to system memory under pressure"
-                );
-            }
+            // Name the device: a process may open more than one adapter, and
+            // only the one it renders with needs to be identified.
+            let name = properties
+                .device_name_as_c_str()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|_| "the selected device".into());
+            eprintln!(
+                "rosemary: Metal: {name}: device-local memory is pageable; the driver may move idle allocations to system memory under pressure"
+            );
         }
 
         Ok(Self {
