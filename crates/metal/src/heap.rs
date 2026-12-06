@@ -144,14 +144,17 @@ struct State {
     /// Blocks a large allocation owns outright, by the index it was given.
     dedicated: Vec<usize>,
     generations: u64,
-    /// Large requests which did not fit a free range although the heap had
-    /// the bytes, which is the signature of fragmentation rather than of a
-    /// full card.
+    /// Requests the sizing meant to carve from a shared block which did not
+    /// fit a free range although the heap had the bytes, which is the
+    /// signature of fragmentation rather than of a full card. A request the
+    /// sizing gives a dedicated block is not counted: that block is the
+    /// policy, not a failure.
     failed_large_requests: u64,
 }
 
 /// What a heap holds: block count, bytes, free bytes, the largest single free
-/// range, and how often a large request found only fragmented space.
+/// range, and how often a request meant for a shared block found only
+/// fragmented space.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Usage {
     pub blocks: usize,
@@ -206,28 +209,27 @@ impl Heap {
         let alignment = alignment.max(1);
         let size = size.max(1).next_multiple_of(alignment);
         let mut state = self.state.lock().expect("buffer heap");
-        if !dedicate_everything()
-            && let Some(allocation) = state.carve(size, alignment)
-        {
+        // The block the sizing policy would give this request, or `None` for
+        // one of its own. Only a request meant for a shared block can be
+        // fragmented; a dedicated block is the policy, not a fallback.
+        let sizing = match self.sizing {
+            BlockSizing::Shared => {
+                let block = default_block(self.capacity);
+                (size <= block).then_some(block)
+            }
+            BlockSizing::Images => {
+                image_block_class(size, image_block_ceiling(crate::gpu::low_memory()))
+            }
+        };
+        let dedicate = dedicate_everything();
+        if !dedicate && let Some(allocation) = state.carve(size, alignment, sizing.is_some()) {
             return Ok(allocation);
         }
-        let own_block = dedicate_everything();
-        let (capacity, own_block) = match own_block {
+        let (capacity, own_block) = match dedicate {
             true => (size, true),
-            false => match self.sizing {
-                BlockSizing::Shared => {
-                    let block = default_block(self.capacity);
-                    match size > block {
-                        true => (size, true),
-                        false => (block, false),
-                    }
-                }
-                BlockSizing::Images => {
-                    match image_block_class(size, image_block_ceiling(crate::gpu::low_memory())) {
-                        Some(class) => (class, false),
-                        None => (size, true),
-                    }
-                }
+            false => match sizing {
+                Some(class) => (class, false),
+                None => (size, true),
             },
         };
         let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
@@ -251,7 +253,7 @@ impl Heap {
             });
         }
         state
-            .carve(size, alignment)
+            .carve(size, alignment, false)
             .ok_or_else(|| "a fresh block had no room for the allocation".to_owned())
     }
 
@@ -457,8 +459,15 @@ impl State {
 
     /// Best fit across the blocks, honouring `alignment` inside the range: the
     /// free run which leaves the smallest remainder, so a large request does
-    /// not consume the only run a later one could have used.
-    fn carve(&mut self, size: u64, alignment: u64) -> Option<Allocation> {
+    /// not consume the only run a later one could have used. `count_fragmentation`
+    /// says whether a miss is the heap's policy (a dedicated block) or a
+    /// fragmented shared block.
+    fn carve(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        count_fragmentation: bool,
+    ) -> Option<Allocation> {
         let mut best: Option<(usize, usize, u64, u64, u64)> = None;
         for (index, block) in self.blocks.iter().enumerate() {
             if block.size == 0 {
@@ -482,7 +491,7 @@ impl State {
                 .iter()
                 .flat_map(|block| block.free.iter().map(|(_, size)| size))
                 .sum::<u64>();
-            if size >= FRAGMENTATION_REQUEST && free >= size {
+            if count_fragmentation && size >= FRAGMENTATION_REQUEST && free >= size {
                 self.failed_large_requests += 1;
             }
             return None;
@@ -613,12 +622,12 @@ mod tests {
             generations: 0,
             failed_large_requests: 0,
         };
-        let first = state.carve(8, 1).expect("room");
+        let first = state.carve(8, 1, false).expect("room");
         assert_eq!(first.offset, 0);
-        let aligned = state.carve(16, 256).expect("room");
+        let aligned = state.carve(16, 256, false).expect("room");
         assert_eq!(aligned.offset, 256);
         // The bytes between the two are still available.
-        let head = state.carve(8, 1).expect("room");
+        let head = state.carve(8, 1, false).expect("room");
         assert_eq!(head.offset, 8);
     }
 
@@ -632,7 +641,7 @@ mod tests {
             generations: 0,
             failed_large_requests: 0,
         };
-        let allocation = state.carve(128, 1).expect("room");
+        let allocation = state.carve(128, 1, false).expect("room");
         assert_eq!(allocation.block, Some(1), "the tighter free range wins");
     }
 
@@ -684,11 +693,18 @@ mod tests {
             generations: 0,
             failed_large_requests: 0,
         };
-        assert!(state.carve(1 << 20, 1).is_none(), "two halves fit nothing");
+        assert!(
+            state.carve(1 << 20, 1, true).is_none(),
+            "two halves fit nothing"
+        );
         assert_eq!(state.failed_large_requests, 1);
         // A request larger than the heap's total free space is capacity, not
         // fragmentation.
-        assert!(state.carve(8 << 20, 1).is_none());
+        assert!(state.carve(8 << 20, 1, true).is_none());
+        assert_eq!(state.failed_large_requests, 1);
+        // A request the sizing gives a dedicated block is the policy, not
+        // fragmentation, so it is not counted.
+        assert!(state.carve(1 << 20, 1, false).is_none());
         assert_eq!(state.failed_large_requests, 1);
     }
 
@@ -703,12 +719,12 @@ mod tests {
             generations: 0,
             failed_large_requests: 0,
         };
-        let first = state.carve(128, 1).expect("room");
+        let first = state.carve(128, 1, false).expect("room");
         assert!(first.pristine);
-        let second = state.carve(128, 1).expect("room");
+        let second = state.carve(128, 1, false).expect("room");
         assert!(second.pristine);
         state.blocks[0].release(first.offset, first.size);
-        let again = state.carve(128, 1).expect("room");
+        let again = state.carve(128, 1, false).expect("room");
         assert_eq!(again.offset, first.offset);
         assert!(!again.pristine);
     }
@@ -724,7 +740,7 @@ mod tests {
             failed_large_requests: 0,
         };
         state.dedicated.push(2);
-        state.carve(64, 1).expect("room");
+        state.carve(64, 1, false).expect("room");
         assert_eq!(state.empty_blocks(), [1]);
     }
 
@@ -747,12 +763,12 @@ mod tests {
     fn a_free_from_before_its_slot_was_reused_does_not_reach_the_new_block() {
         let mut state = State::default();
         let index = state.place(block(1024));
-        let stale = state.carve(128, 1).expect("room");
+        let stale = state.carve(128, 1, false).expect("room");
         state.blocks[index].size = 0;
         state.blocks[index].free.clear();
         assert_eq!(state.place(block(1024)), index);
         assert!(!state.owns(index, stale.generation));
-        let live = state.carve(128, 1).expect("room");
+        let live = state.carve(128, 1, false).expect("room");
         assert!(state.owns(index, live.generation));
     }
 
@@ -762,8 +778,8 @@ mod tests {
     fn a_double_free_is_caught() {
         let mut state = State::default();
         state.place(block(1024));
-        let taken = state.carve(128, 1).expect("room");
-        state.carve(128, 1).expect("room");
+        let taken = state.carve(128, 1, false).expect("room");
+        state.carve(128, 1, false).expect("room");
         state.blocks[0].release(taken.offset, taken.size);
         state.blocks[0].release(taken.offset, taken.size);
     }
@@ -777,7 +793,7 @@ mod tests {
             failed_large_requests: 0,
         };
         let mut taken = Vec::new();
-        while let Some(allocation) = state.carve(128, 1) {
+        while let Some(allocation) = state.carve(128, 1, false) {
             taken.push(allocation);
         }
         assert_eq!(taken.len(), 8);

@@ -968,10 +968,10 @@ impl Gpu {
 
     /// What the buffer and image heaps hold, for `ROSEMARY_METAL_STATS`:
     /// blocks, their size, the free part of it, the largest free range, and
-    /// how often a large request could not use the free space, or `None`
-    /// while every heap is empty. Held minus free is what live resources
-    /// occupy, so a heap that grows while little of it is free is a guest
-    /// holding resources, and one that grows while much is free is
+    /// how often a request meant for a shared block found only fragments, or
+    /// `None` while every heap is empty. Held minus free is what live
+    /// resources occupy, so a heap that grows while little of it is free is a
+    /// guest holding resources, and one that grows while much is free is
     /// fragmentation.
     pub fn heap_report(&self) -> Option<String> {
         let shared = self.buffers.get().map_or(Usage::default(), Heap::usage);
