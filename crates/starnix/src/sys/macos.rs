@@ -539,6 +539,7 @@ pub fn memory() -> Memory {
     let page = page_size();
     let bytes = |pages: u32| pages as u64 * page;
     Memory {
+        total: sysctl::by_name::<u64>(c"hw.memsize").unwrap_or(0),
         free: bytes(vm.free_count),
         active: bytes(vm.active_count),
         inactive: bytes(vm.inactive_count),

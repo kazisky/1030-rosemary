@@ -100,13 +100,23 @@ const PRIORITY_BUFFER: f32 = 0.5;
 const PRIORITY_STAGING: f32 = 0.25;
 
 /// System-memory spill is a safety net, not a second GPU. The default limit
-/// scales with device-local memory, and `ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB`
-/// overrides it. Zero refuses every spill.
+/// scales with device-local memory, is capped by the host's own memory so a
+/// small machine cannot be pushed into swap, and
+/// `ROSEMARY_METAL_HOST_MEMORY_LIMIT_MB` overrides it. Zero refuses every
+/// spill.
 const HOST_FALLBACK_MIN: u64 = 256 << 20;
 const HOST_FALLBACK_MAX: u64 = 2 << 30;
 
-fn scaled_host_fallback_limit(device_local: u64) -> u64 {
-    (device_local / 2).clamp(HOST_FALLBACK_MIN, HOST_FALLBACK_MAX)
+/// Spilling more than an eighth of physical memory on a host of any size
+/// risks the pages the guest is actively using.
+const HOST_FALLBACK_HOST_FRACTION: u64 = 8;
+
+fn scaled_host_fallback_limit(device_local: u64, host_total: u64) -> u64 {
+    let limit = match host_total {
+        0 => device_local / 2,
+        total => (device_local / 2).min(total / HOST_FALLBACK_HOST_FRACTION),
+    };
+    limit.clamp(HOST_FALLBACK_MIN, HOST_FALLBACK_MAX)
 }
 
 pub(super) fn host_fallback_limit(device_local: u64) -> u64 {
@@ -116,7 +126,9 @@ pub(super) fn host_fallback_limit(device_local: u64) -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|mib| mib << 20);
 
-    (*OVERRIDE).unwrap_or_else(|| scaled_host_fallback_limit(device_local))
+    (*OVERRIDE).unwrap_or_else(|| {
+        scaled_host_fallback_limit(device_local, starnix::system::memory().total)
+    })
 }
 
 /// Whether `bytes` more fit under a limit of `limit`, with no overflow.
@@ -2277,10 +2289,23 @@ mod tests {
 
     #[test]
     fn the_fallback_limit_scales_with_device_memory() {
-        assert_eq!(scaled_host_fallback_limit(0), HOST_FALLBACK_MIN);
-        assert_eq!(scaled_host_fallback_limit(512 << 20), HOST_FALLBACK_MIN);
-        assert_eq!(scaled_host_fallback_limit(2 << 30), 1 << 30);
-        assert_eq!(scaled_host_fallback_limit(8 << 30), HOST_FALLBACK_MAX);
+        assert_eq!(scaled_host_fallback_limit(0, 0), HOST_FALLBACK_MIN);
+        assert_eq!(scaled_host_fallback_limit(512 << 20, 0), HOST_FALLBACK_MIN);
+        assert_eq!(scaled_host_fallback_limit(2 << 30, 0), 1 << 30);
+        assert_eq!(scaled_host_fallback_limit(8 << 30, 0), HOST_FALLBACK_MAX);
+    }
+
+    #[test]
+    fn the_fallback_limit_does_not_outgrow_the_host() {
+        // 4 GiB of host memory admits 512 MiB even beside an 8 GiB card.
+        assert_eq!(scaled_host_fallback_limit(8 << 30, 4 << 30), 512 << 20);
+        // The floor still applies on a host so small the fraction is less.
+        assert_eq!(
+            scaled_host_fallback_limit(8 << 30, 1 << 30),
+            HOST_FALLBACK_MIN
+        );
+        // A host which does not report total memory keeps the device rule.
+        assert_eq!(scaled_host_fallback_limit(8 << 30, 0), HOST_FALLBACK_MAX);
     }
 
     #[test]

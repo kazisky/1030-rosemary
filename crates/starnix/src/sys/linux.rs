@@ -391,6 +391,7 @@ fn meminfo(text: &str, key: &str) -> u64 {
 pub fn memory() -> Memory {
     let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     Memory {
+        total: meminfo(&text, "MemTotal:"),
         free: meminfo(&text, "MemFree:"),
         active: meminfo(&text, "Active:"),
         inactive: meminfo(&text, "Inactive:"),

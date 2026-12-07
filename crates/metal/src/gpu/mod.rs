@@ -1138,6 +1138,12 @@ impl Gpu {
 
         let device_local = crate::vulkan::device_local_capacity(&memory);
         let host_fallback_limit = memory::host_fallback_limit(device_local);
+        if memory::host_memory_fallback() {
+            eprintln!(
+                "rosemary: Metal: system-memory fallback limit={} MiB",
+                host_fallback_limit >> 20
+            );
+        }
         if pageable_memory {
             // Name the device: a process may open more than one adapter, and
             // only the one it renders with needs to be identified.

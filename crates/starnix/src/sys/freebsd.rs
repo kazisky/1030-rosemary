@@ -335,6 +335,7 @@ pub fn set_name(_name: &CStr) -> io::Result<()> {
 pub fn memory() -> Memory {
     let pages = |name: &CStr| sysctl::by_name::<u32>(name).unwrap_or(0) as u64 * page_size();
     Memory {
+        total: sysctl::by_name::<u64>(c"hw.physmem").unwrap_or(0),
         free: pages(c"vm.stats.vm.v_free_count"),
         active: pages(c"vm.stats.vm.v_active_count"),
         inactive: pages(c"vm.stats.vm.v_inactive_count"),

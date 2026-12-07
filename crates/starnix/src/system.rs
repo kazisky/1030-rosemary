@@ -8,6 +8,8 @@ use crate::sys;
 /// approximating it from a neighbour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Memory {
+    /// Physical memory installed, before any of it is in use.
+    pub total: u64,
     pub free: u64,
     pub active: u64,
     pub inactive: u64,
