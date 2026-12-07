@@ -449,6 +449,7 @@ impl Gpu {
 
     /// Say once that a spill was refused because the fallback limit is full.
     pub(super) fn spill_refused(&self, bytes: u64) {
+        crate::stats::count(crate::stats::Counter::SpillRefused);
         #[static_init::dynamic]
         static NOTED: AtomicBool = AtomicBool::new(false);
         if !NOTED.swap(true, Ordering::Relaxed) {
@@ -844,6 +845,10 @@ impl Gpu {
                 self.spill_refused(requirements.size);
                 return Err("system-memory fallback limit reached".into());
             }
+            crate::stats::count(match prespill {
+                true => crate::stats::Counter::Prespill,
+                false => crate::stats::Counter::SpillAfterFailure,
+            });
             self.note_host_fallback(requirements.size);
         }
         let (buffer, allocation) = (buffer.take(), allocation.take());
@@ -1148,6 +1153,7 @@ impl Gpu {
                 self.fallback_memory_type(requirements.memory_type_bits, memory_type)
             && let Ok(binding) = spill(fallback)
         {
+            crate::stats::count(crate::stats::Counter::Prespill);
             self.note_host_fallback(requirements.size);
             return Ok(binding);
         }
@@ -1167,6 +1173,7 @@ impl Gpu {
                 };
                 match spill(fallback) {
                     Ok(binding) => {
+                        crate::stats::count(crate::stats::Counter::SpillAfterFailure);
                         self.note_host_fallback(requirements.size);
                         Ok(binding)
                     }
@@ -1237,8 +1244,10 @@ impl Gpu {
         };
         // SAFETY: a well-formed allocation on this live device, dedicated to
         // an image of its own, and both structures outlive the call.
-        let memory = unsafe { self.device.allocate_memory(&info, None) }
-            .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
+        let memory = unsafe { self.device.allocate_memory(&info, None) }.map_err(|error| {
+            crate::stats::count(crate::stats::Counter::AllocationFailures);
+            format!("vkAllocateMemory failed with {error:?}")
+        })?;
         let memory = Guard::new(memory, |memory| {
             // SAFETY: memory of this device's, bound to nothing which survives.
             unsafe { self.device.free_memory(memory, None) };

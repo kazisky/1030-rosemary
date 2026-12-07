@@ -84,6 +84,7 @@ impl Placement {
                 ));
             }
         };
+        crate::stats::count(crate::stats::Counter::SpillAfterFailure);
         gpu.note_host_fallback(size);
         Ok(Arc::new(Self {
             gpu,
@@ -152,8 +153,10 @@ fn allocate(
     };
     // SAFETY: a well-formed allocation on this live device, and both
     // structures outlive the call.
-    unsafe { gpu.device.allocate_memory(&info, None) }
-        .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))
+    unsafe { gpu.device.allocate_memory(&info, None) }.map_err(|error| {
+        crate::stats::count(crate::stats::Counter::AllocationFailures);
+        format!("vkAllocateMemory failed with {error:?}")
+    })
 }
 
 impl Gpu {

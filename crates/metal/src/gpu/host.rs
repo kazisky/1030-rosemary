@@ -260,8 +260,10 @@ impl Gpu {
             .push_next(&mut import);
         // SAFETY: an aligned range of a live mapping, imported as the
         // pointer's own properties allow.
-        let memory = unsafe { self.device.allocate_memory(&allocate, None) }
-            .map_err(|error| format!("vkAllocateMemory (host pointer) failed with {error:?}"))?;
+        let memory = unsafe { self.device.allocate_memory(&allocate, None) }.map_err(|error| {
+            crate::stats::count(crate::stats::Counter::AllocationFailures);
+            format!("vkAllocateMemory (host pointer) failed with {error:?}")
+        })?;
         let memory = Guard::new(memory, |memory| {
             // SAFETY: memory of this device's that nothing is bound to.
             unsafe { self.device.free_memory(memory, None) };

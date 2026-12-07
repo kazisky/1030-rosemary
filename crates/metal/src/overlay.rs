@@ -435,8 +435,10 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
         .push_next(&mut import)
         .push_next(&mut dedicated);
     // SAFETY: a well-formed allocate info importing a live descriptor.
-    let memory = unsafe { device.allocate_memory(&allocate, None) }
-        .map_err(|error| format!("importing a dma-buf failed with {error:?}"))?;
+    let memory = unsafe { device.allocate_memory(&allocate, None) }.map_err(|error| {
+        crate::stats::count(crate::stats::Counter::AllocationFailures);
+        format!("importing a dma-buf failed with {error:?}")
+    })?;
     // The allocation owns the descriptor now.
     std::mem::forget(fd);
     let memory = gpu::Guard::new(memory, |memory| {

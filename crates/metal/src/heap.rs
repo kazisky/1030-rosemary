@@ -379,8 +379,10 @@ impl Heap {
         };
         // SAFETY: a well-formed allocation on this live device, and the
         // priority structure outlives the call.
-        let memory = unsafe { device.allocate_memory(&info, None) }
-            .map_err(|error| format!("vkAllocateMemory of {size} bytes failed with {error:?}"))?;
+        let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|error| {
+            crate::stats::count(crate::stats::Counter::AllocationFailures);
+            format!("vkAllocateMemory of {size} bytes failed with {error:?}")
+        })?;
         if !self.mapped {
             return Ok(Block {
                 memory,
