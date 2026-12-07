@@ -241,7 +241,18 @@ fn configured_working_set(value: u64) -> u64 {
 pub(super) unsafe extern "C" fn recommended_working_set(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: an `RosemaryMTLDevice`.
     let value = unsafe { object::body::<Device>(receiver) }.recommended_working_set;
-    configured_working_set(value)
+    let value = configured_working_set(value);
+    // What the guest sizes its caches from, so a run's heap growth can be
+    // read against the number it was told rather than guessed at.
+    #[static_init::dynamic]
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "rosemary: Metal: recommendedMaxWorkingSetSize={} MiB",
+            value >> 20
+        );
+    }
+    value
 }
 
 pub(super) unsafe extern "C" fn max_buffer_length(receiver: Id, _sel: Sel) -> u64 {

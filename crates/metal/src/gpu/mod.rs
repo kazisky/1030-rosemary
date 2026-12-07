@@ -1136,11 +1136,7 @@ impl Gpu {
             vk::Sampler::null()
         };
 
-        let device_local = memory.memory_heaps[..memory.memory_heap_count as usize]
-            .iter()
-            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|heap| heap.size)
-            .sum::<u64>();
+        let device_local = crate::vulkan::device_local_capacity(&memory);
         let host_fallback_limit = memory::host_fallback_limit(device_local);
         if pageable_memory {
             // Name the device: a process may open more than one adapter, and

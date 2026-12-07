@@ -299,6 +299,51 @@ fn adapter_rank(
     }
 }
 
+/// The heaps which hold video memory itself. A discrete driver may also expose
+/// a host-visible aperture into the same VRAM as a separate device-local heap;
+/// counting it would double that memory, and an allocation of its type is not
+/// what an ordinary texture lives in. An integrated adapter's only heap is
+/// host-visible by design, so with no separate heap every device-local heap
+/// counts.
+fn vram_heap_indices(memory: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let heap_count = memory.memory_heap_count as usize;
+    let mut host_visible_heaps = 0u32;
+    for memory_type in &memory.memory_types[..memory.memory_type_count as usize] {
+        if memory_type
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        {
+            host_visible_heaps |= 1 << memory_type.heap_index;
+        }
+    }
+    let mut device_local = Vec::new();
+    let mut separate = Vec::new();
+    for index in 0..heap_count {
+        if !memory.memory_heaps[index]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            continue;
+        }
+        device_local.push(index);
+        if host_visible_heaps & (1 << index) == 0 {
+            separate.push(index);
+        }
+    }
+    match separate.is_empty() {
+        true => device_local,
+        false => separate,
+    }
+}
+
+/// The capacity of the heaps a texture is really allocated from.
+pub(crate) fn device_local_capacity(memory: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    vram_heap_indices(memory)
+        .into_iter()
+        .map(|index| memory.memory_heaps[index].size)
+        .sum()
+}
+
 /// Whether the profile `auto` should turn on: an integrated adapter, or at
 /// most 4 GiB of device-local memory. A device with no device-local heap at
 /// all - a CPU implementation - counts as low memory too.
@@ -310,12 +355,7 @@ fn low_memory_suggested(
     if properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
         return true;
     }
-    let capacity = memory.memory_heaps[..memory.memory_heap_count as usize]
-        .iter()
-        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .map(|heap| heap.size)
-        .sum::<u64>();
-    capacity <= LOW_MEMORY_DEVICE_LOCAL
+    device_local_capacity(memory) <= LOW_MEMORY_DEVICE_LOCAL
 }
 
 fn recommended_working_set(
@@ -323,11 +363,8 @@ fn recommended_working_set(
     budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
 ) -> u64 {
     let heaps = &memory.memory_heaps[..memory.memory_heap_count as usize];
-    let device_local_capacity: u64 = heaps
-        .iter()
-        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .map(|heap| heap.size)
-        .sum();
+    let vram_heaps = vram_heap_indices(memory);
+    let device_local_capacity: u64 = vram_heaps.iter().map(|index| heaps[*index].size).sum();
     let total_capacity: u64 = heaps.iter().map(|heap| heap.size).sum();
     let capacity = if device_local_capacity > 0 {
         device_local_capacity
@@ -336,11 +373,9 @@ fn recommended_working_set(
     };
 
     let device_local_budget = budget.map_or(0, |budget| {
-        heaps
+        vram_heaps
             .iter()
-            .enumerate()
-            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|(index, _)| budget.heap_budget[index])
+            .map(|index| budget.heap_budget[*index])
             .sum()
     });
     let total_budget = budget.map_or(0, |budget| {
@@ -800,6 +835,47 @@ mod tests {
             recommended_working_set(&memory, None),
             8 * 1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn working_set_ignores_a_host_visible_aperture_heap() {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            memory_type_count: 2,
+            ..Default::default()
+        };
+        memory.memory_heaps[0].size = 2048 << 20;
+        memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        memory.memory_heaps[1].size = 246 << 20;
+        memory.memory_heaps[1].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        memory.memory_types[0].heap_index = 0;
+        memory.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        memory.memory_types[1].heap_index = 1;
+        memory.memory_types[1].property_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+
+        assert_eq!(recommended_working_set(&memory, None), 2048 << 20);
+        assert!(low_memory_suggested(
+            &properties(vk::PhysicalDeviceType::DISCRETE_GPU, 16384),
+            &memory
+        ));
+    }
+
+    #[test]
+    fn an_integrated_adapter_still_counts_its_host_visible_heap() {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 1,
+            memory_type_count: 1,
+            ..Default::default()
+        };
+        memory.memory_heaps[0].size = 8 << 30;
+        memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        memory.memory_types[0].heap_index = 0;
+        memory.memory_types[0].property_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+
+        assert_eq!(recommended_working_set(&memory, None), 8 << 30);
+        assert_eq!(device_local_capacity(&memory), 8 << 30);
     }
 
     #[test]
