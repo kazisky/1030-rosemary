@@ -26,6 +26,8 @@ counters!(
     BuffersCreated = "buffers_created",
     BuffersReused = "buffers_reused",
     ImagesReused = "images_reused",
+    ImagePoolCandidates = "image_pool_candidates",
+    ImagePoolMisses = "image_pool_misses",
     BufferBytes = "buffer_bytes",
     SetBytesCalls = "set_bytes_calls",
     SetBytesBytes = "set_bytes_bytes",
@@ -168,6 +170,58 @@ pub fn frame() {
     add(Counter::Frames, 1);
 }
 
+/// Requests the image pool saw, and how many found a match, per shape. A
+/// shape which is requested often and misses often is churn the pool does not
+/// capture; a shape which is never requested but is destroyed often is one a
+/// sampled-colour pool would have to be extended to.
+struct PoolShape {
+    shape: String,
+    requests: u64,
+    misses: u64,
+    unpooled: u64,
+}
+
+const POOL_SHAPES: usize = 32;
+static POOL_SHAPE_COUNTS: std::sync::Mutex<Vec<PoolShape>> = std::sync::Mutex::new(Vec::new());
+
+fn update_pool_shape(shape: &str, update: impl FnOnce(&mut PoolShape)) {
+    if !enabled() {
+        return;
+    }
+    let mut shapes = POOL_SHAPE_COUNTS.lock().expect("pool shapes");
+    let index = match shapes.iter().position(|entry| entry.shape == shape) {
+        Some(index) => index,
+        None if shapes.len() < POOL_SHAPES => {
+            shapes.push(PoolShape {
+                shape: shape.to_owned(),
+                requests: 0,
+                misses: 0,
+                unpooled: 0,
+            });
+            shapes.len() - 1
+        }
+        // A diagnostic may not grow without bound; the shapes seen first are
+        // the ones already under the most pressure.
+        None => return,
+    };
+    update(&mut shapes[index]);
+}
+
+/// A request for a pooled image of `shape`, and whether one was found.
+pub fn pool_request(shape: &str, found: bool) {
+    update_pool_shape(shape, |entry| {
+        entry.requests += 1;
+        if !found {
+            entry.misses += 1;
+        }
+    });
+}
+
+/// An image of `shape` was destroyed instead of being kept for reuse.
+pub fn pool_unpooled(shape: &str) {
+    update_pool_shape(shape, |entry| entry.unpooled += 1);
+}
+
 pub fn timer() -> Option<Instant> {
     enabled().then(Instant::now)
 }
@@ -209,7 +263,38 @@ pub fn tick() {
         .join(" ");
     crate::gpu::emit_line(&format!("rosemary: Metal: stats {line}"));
     report_memory();
+    report_image_pool();
     report_shader_cache();
+}
+
+/// The image-pool shapes seen this interval, worst first: `requests/misses` is
+/// how often a pooled image was asked for and not found, and `unpooled` how
+/// often a destroyed image was not kept. A sampled-colour shape near the top
+/// is the case for pooling it; a depth or multisample shape there means the
+/// pool is too small.
+fn report_image_pool() {
+    let mut shapes = {
+        let mut counts = POOL_SHAPE_COUNTS.lock().expect("pool shapes");
+        std::mem::take(&mut *counts)
+    };
+    if shapes.is_empty() {
+        return;
+    }
+    shapes.sort_by_key(|entry| std::cmp::Reverse(entry.misses + entry.unpooled));
+    let shown = shapes
+        .iter()
+        .take(4)
+        .map(|entry| {
+            format!(
+                "{}={}/{}/{}",
+                entry.shape, entry.requests, entry.misses, entry.unpooled
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    crate::gpu::emit_line(&format!(
+        "rosemary: Metal: image pool shapes (requests/misses/unpooled) {shown}"
+    ));
 }
 
 /// Live buffer memory, as totals: a leak shows as one of these climbing.

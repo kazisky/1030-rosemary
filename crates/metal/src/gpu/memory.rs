@@ -345,6 +345,20 @@ fn evict_for(
     evicted
 }
 
+/// The shape a pool statistic is grouped by, compact enough for one log line.
+fn pool_shape(description: &ImageDescription) -> String {
+    format!(
+        "{}x{}x{}x{}x{}x{}_{:?}",
+        description.width.max(1),
+        description.height.max(1),
+        description.depth.max(1),
+        description.levels.max(1),
+        description.layers.max(1),
+        description.samples,
+        description.format,
+    )
+}
+
 /// The bytes an image of this description is accounted as, for the pool's
 /// budget. Mip levels are ignored, so this is a lower bound; the pool limit
 /// is generous enough that the difference does not matter. Samples are not:
@@ -524,9 +538,22 @@ impl Gpu {
         if !attachment_reuse_candidate(description) {
             return None;
         }
+        crate::stats::count(crate::stats::Counter::ImagePoolCandidates);
         let key = ImagePoolKey::of(description);
         let mut pool = self.image_pool.lock().expect("image pool");
-        let index = pool.iter().position(|pooled| pooled.key == key)?;
+        let index = match pool.iter().position(|pooled| pooled.key == key) {
+            Some(index) => index,
+            None => {
+                crate::stats::count(crate::stats::Counter::ImagePoolMisses);
+                if crate::stats::enabled() {
+                    crate::stats::pool_request(&pool_shape(description), false);
+                }
+                return None;
+            }
+        };
+        if crate::stats::enabled() {
+            crate::stats::pool_request(&pool_shape(description), true);
+        }
         let pooled = pool.swap_remove(index);
         crate::stats::count(crate::stats::Counter::ImagesReused);
         Some(pooled.image)
@@ -539,8 +566,13 @@ impl Gpu {
         image: GpuImage,
         description: &ImageDescription,
     ) -> Option<GpuImage> {
-        if !attachment_reuse_candidate(description)
-            || image.placement.is_some()
+        if !attachment_reuse_candidate(description) {
+            if crate::stats::enabled() {
+                crate::stats::pool_unpooled(&pool_shape(description));
+            }
+            return Some(image);
+        }
+        if image.placement.is_some()
             || image.host_fallback_bytes > 0
             || image.image == vk::Image::null()
             || image.view == vk::ImageView::null()
