@@ -1404,6 +1404,8 @@ pub struct GpuImage {
     /// the memory.
     pub host_fallback_bytes: u64,
     pub view: vk::ImageView,
+    /// The swizzle `view` applies: a copy or blit of the image bypasses it.
+    pub components: vk::ComponentMapping,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
     pub width: u32,
@@ -1463,6 +1465,12 @@ pub struct CheckedRegion {
 }
 
 impl GpuImage {
+    /// Whether `view` applies exactly `components`.
+    pub fn viewed_through(&self, components: vk::ComponentMapping) -> bool {
+        let swizzles = |c: vk::ComponentMapping| [c.r, c.g, c.b, c.a];
+        swizzles(self.components) == swizzles(components)
+    }
+
     /// The extent of one mip level, which is the base extent halved `level`
     /// times and never below one texel.
     pub fn level_extent(&self, level: u32) -> [u32; 3] {
@@ -1552,6 +1560,7 @@ impl GpuImage {
             placement: None,
             host_fallback_bytes: 0,
             view: vk::ImageView::null(),
+            components: vk::ComponentMapping::default(),
             format: vk::Format::UNDEFINED,
             aspect: vk::ImageAspectFlags::COLOR,
             width: 0,

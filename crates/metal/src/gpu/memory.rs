@@ -2467,6 +2467,7 @@ impl Gpu {
             host_fallback_bytes: binding.fallback_bytes,
             placement,
             view,
+            components: view_components(description.components, usage),
             format: description.format,
             aspect: aspect_of(description.format),
             width: description.width.max(1),
@@ -2526,12 +2527,13 @@ impl Gpu {
         if is_srgb(format) {
             usage &= !vk::ImageUsageFlags::STORAGE;
         }
+        let components = view_components(components, usage);
         let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .image(source.image)
             .view_type(view_type)
             .format(format)
-            .components(view_components(components, usage))
+            .components(components)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: view_aspect,
                 base_mip_level: levels.start,
@@ -2553,6 +2555,7 @@ impl Gpu {
             placement: None,
             host_fallback_bytes: 0,
             view,
+            components,
             format,
             aspect,
             width: source.width,
