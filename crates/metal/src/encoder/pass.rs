@@ -72,7 +72,7 @@ pub(super) fn record_depth_stencil_bridge(
     let buffer = if bridge.staging == vk::Buffer::null() {
         let staging = command.gpu.create_staging_buffer(length)?;
         let buffer = staging.buffer;
-        command.staging.push(staging);
+        command.arena.staging.push(staging);
         bridge.staging = buffer;
         buffer
     } else {
@@ -166,6 +166,7 @@ pub(super) fn record_depth_stencil_bridge(
 
 pub(crate) const RENDER_TARGETS: usize = 8;
 
+#[derive(Clone, Copy)]
 pub(crate) struct RenderPassDescriptor {
     pub colors: [AttachmentDescriptor; RENDER_TARGETS],
     pub depth: AttachmentDescriptor,
@@ -1205,51 +1206,25 @@ fn promote_attachment(texture: Id) {
     if texture.is_null() || !object::is_kind(texture, c"RosemaryMTLTexture") {
         return;
     }
-    // SAFETY: a texture of this crate's, as for the reference taken below.
+    // The caller kept it on its own thread, before the pass was recorded.
+    // SAFETY: a texture of this crate's.
     unsafe { object::body::<Texture>(texture) }.promote(texture);
 }
 
-/// Begin the pass `descriptor` describes on `encoder_object`'s command
+/// Begin the pass `descriptor` describes on `encoder`'s command
 /// buffer. A parallel encoder's pass is begun for secondary command buffers,
 /// so nothing else is recorded into it here.
 pub(crate) fn begin_render_pass(
-    encoder_object: Id,
+    encoder: &mut Encoder,
     descriptor: &RenderPassDescriptor,
     secondary: bool,
 ) {
-    // SAFETY: an encoder this crate just made.
-    let encoder = unsafe { object::body::<Encoder>(encoder_object) };
     let command = encoder.command();
     let gpu = command.gpu;
 
-    // A spilled attachment moves back before anything retains it: the
-    // reference below names a handle which must not then be replaced.
-    for color in &descriptor.colors {
-        for texture in [color.texture, color.resolve_texture] {
-            promote_attachment(texture);
-        }
-    }
-    for attachment in [&descriptor.depth, &descriptor.stencil] {
-        for texture in [attachment.texture, attachment.resolve_texture] {
-            promote_attachment(texture);
-        }
-    }
-
-    // Gathered below, which reads each attachment's image and makes views of
-    // it, so hold every one first: a sweep must not move one mid-gather.
-    for color in &descriptor.colors {
-        for texture in [color.texture, color.resolve_texture] {
-            command.retain(texture);
-            command.gpu.note_promoted_use(texture);
-        }
-    }
-    for attachment in [&descriptor.depth, &descriptor.stencil] {
-        for texture in [attachment.texture, attachment.resolve_texture] {
-            command.retain(texture);
-            command.gpu.note_promoted_use(texture);
-        }
-    }
-
+    // The descriptor's attachments were promoted and kept (which pins them)
+    // on the guest's thread before this pass was handed over; see
+    // `RenderPassDescriptor::keep_resources`.
     let attachments = match gather_attachments(gpu, descriptor) {
         Ok(attachments) => attachments,
         Err(reason) => {
@@ -1300,9 +1275,11 @@ pub(crate) fn begin_render_pass(
     };
     command.framebuffers.extend(target.framebuffer());
     for texture in textures {
-        // The reference comes before the image is read, so a squeeze cannot
-        // swap the texture out from under the pass being begun.
-        command.retain(texture);
+        // A descriptor attachment is already kept and pinned by the handle;
+        // only a temporary gathered above needs a reference here.
+        if owned_textures.contains(&texture) {
+            command.retain(texture);
+        }
         command.gpu.note_promoted_use(texture);
         // SAFETY: only textures of this crate's are attached.
         let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
@@ -1323,7 +1300,6 @@ pub(crate) fn begin_render_pass(
         || !copies.is_empty()
         || !bridges.is_empty();
     encoder.visibility = VisibilityTarget::of(descriptor);
-    command.retain(descriptor.visibility_result_buffer);
     let area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: vk::Extent2D { width, height },
@@ -1860,7 +1836,13 @@ pub(super) unsafe extern "C" fn attachment_clear_depth(receiver: Id, _sel: Sel) 
 }
 
 pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> Id {
-    new_encoder(receiver, Kind::Compute)
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Compute,
+            concurrent: false,
+        },
+    )
 }
 
 /// `MTLDispatchTypeConcurrent`.
@@ -1871,31 +1853,56 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     _sel: Sel,
     dispatch_type: u64,
 ) -> Id {
-    let encoder = new_encoder(receiver, Kind::Compute);
-    if !encoder.is_null() {
-        // SAFETY: the encoder just made.
-        unsafe { object::body::<Encoder>(encoder) }.concurrent =
-            dispatch_type == DISPATCH_CONCURRENT;
-    }
-    encoder
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Compute,
+            concurrent: dispatch_type == DISPATCH_CONCURRENT,
+        },
+    )
 }
 
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {
-    new_encoder(receiver, Kind::Blit)
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Blit,
+            concurrent: false,
+        },
+    )
 }
 
 pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, descriptor: Id) -> Id {
     if descriptor.is_null() {
         return std::ptr::null_mut();
     }
-    let encoder = new_encoder(receiver, Kind::Render);
-    if encoder.is_null() {
-        return encoder;
-    }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
-    begin_render_pass(encoder, described, false);
-    encoder
+    let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    described.promote_attachments();
+    // SAFETY: a command buffer of this crate's.
+    described.keep_resources(unsafe { CommandHandle::of(receiver) });
+    EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
+}
+
+impl RenderPassDescriptor {
+    /// Move a spilled attachment back before it is kept: a reference names a
+    /// handle which must not then be replaced.
+    pub(super) fn promote_attachments(&self) {
+        for attachment in self.colors.iter().chain([&self.depth, &self.stencil]) {
+            promote_attachment(attachment.texture);
+            promote_attachment(attachment.resolve_texture);
+        }
+    }
+
+    /// Keep what a pass over this descriptor uses for as long as `command`
+    /// does, whatever the guest does with the descriptor next.
+    pub(super) fn keep_resources(&self, command: &mut CommandHandle) {
+        for attachment in self.colors.iter().chain([&self.depth, &self.stencil]) {
+            command.keep(attachment.texture);
+            command.keep(attachment.resolve_texture);
+        }
+        command.keep(self.visibility_result_buffer);
+    }
 }
 
 #[cfg(test)]

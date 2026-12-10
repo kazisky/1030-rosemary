@@ -68,11 +68,17 @@ fn linear_bytes(
 /// `-synchronizeResource:`: the CPU's copy of a managed buffer takes what the
 /// device wrote to its own. A texture has one copy only.
 pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, resource: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(resource);
+    encoder.call(move |encoder| record_synchronize_resource(encoder, resource));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
     if resource.is_null() || !object::is_kind(resource, c"RosemaryMTLBuffer") {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: a buffer of this crate's, checked above.
     let buffer = unsafe { object::body::<Buffer>(resource) };
@@ -85,6 +91,8 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
         .dst_offset(offset)
         .size(length);
     encoder.track_copy(Operand::Buffer, Operand::Buffer);
+    // What this brings back includes what this encoder's copies wrote.
+    encoder.barrier();
     // SAFETY: recording into this command buffer.
     encoder.record_named("blit synchronizeResource", || unsafe {
         command
@@ -92,7 +100,6 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
             .device
             .cmd_copy_buffer(command.command_buffer, device, host, &[region]);
     });
-    command.retain(resource);
 }
 
 pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
@@ -104,18 +111,36 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
     destination_offset: u64,
     size: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(source);
+    encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_buffer_to_buffer(
+            encoder,
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            size,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_buffer_to_buffer(
+    encoder: &mut Encoder,
+    source: Id,
+    source_offset: u64,
+    destination: Id,
+    destination_offset: u64,
+    size: u64,
+) {
     if source.is_null() || destination.is_null() || size == 0 {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
-    // Metal retains both, and the references must come before their handles
-    // are read so a squeeze cannot swap one while the copy is recorded.
-    command.retain(source);
-    command.retain(destination);
-    command.gpu.note_promoted_use(source);
-    command.gpu.note_promoted_use(destination);
+    // The caller kept both on its own thread, before the copy was recorded.
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -212,18 +237,46 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
     origin: MtlOrigin,
     options: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(source);
+    encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_buffer_to_texture_options(
+            encoder,
+            source,
+            source_offset,
+            bytes_per_row,
+            bytes_per_image,
+            size,
+            destination,
+            slice,
+            level,
+            origin,
+            options,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_buffer_to_texture_options(
+    encoder: &mut Encoder,
+    source: Id,
+    source_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    size: MtlSize,
+    destination: Id,
+    slice: u64,
+    level: u64,
+    origin: MtlOrigin,
+    options: u64,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
-    // Metal retains both, and the references must come before their handles
-    // are read so a squeeze cannot swap one while the copy is recorded.
-    command.retain(source);
-    command.retain(destination);
-    command.gpu.note_promoted_use(source);
-    command.gpu.note_promoted_use(destination);
+    // The caller kept both on its own thread, before the copy was recorded.
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -342,18 +395,46 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
     bytes_per_image: u64,
     options: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(source);
+    encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_texture_to_buffer_options(
+            encoder,
+            source,
+            slice,
+            level,
+            origin,
+            size,
+            destination,
+            destination_offset,
+            bytes_per_row,
+            bytes_per_image,
+            options,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_texture_to_buffer_options(
+    encoder: &mut Encoder,
+    source: Id,
+    slice: u64,
+    level: u64,
+    origin: MtlOrigin,
+    size: MtlSize,
+    destination: Id,
+    destination_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    options: u64,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
-    // Metal retains both, and the references must come before their handles
-    // are read so a squeeze cannot swap one while the copy is recorded.
-    command.retain(source);
-    command.retain(destination);
-    command.gpu.note_promoted_use(source);
-    command.gpu.note_promoted_use(destination);
+    // The caller kept both on its own thread, before the copy was recorded.
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -439,18 +520,44 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
     destination_level: u64,
     destination_origin: MtlOrigin,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(source);
+    encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_texture_to_texture(
+            encoder,
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_texture_to_texture(
+    encoder: &mut Encoder,
+    source: Id,
+    source_slice: u64,
+    source_level: u64,
+    source_origin: MtlOrigin,
+    size: MtlSize,
+    destination: Id,
+    destination_slice: u64,
+    destination_level: u64,
+    destination_origin: MtlOrigin,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
-    // Metal retains both, and the references must come before their handles
-    // are read so a squeeze cannot swap one while the copy is recorded.
-    command.retain(source);
-    command.retain(destination);
-    command.gpu.note_promoted_use(source);
-    command.gpu.note_promoted_use(destination);
+    // The caller kept both on its own thread, before the copy was recorded.
     // SAFETY: only textures of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -538,15 +645,19 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
 /// `-generateMipmapsForTexture:`: a chain of halving blits, which is what
 /// Metal's own implementation does for a colour texture.
 pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, texture: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    encoder.keep(texture);
+    encoder.call(move |encoder| record_generate_mipmaps(encoder, texture));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     if texture.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
-    // The reference comes before the image is read, as for a copy.
-    command.retain(texture);
-    command.gpu.note_promoted_use(texture);
+    // The caller kept it on its own thread, before the copy was recorded.
     // SAFETY: only a texture of this crate's reaches a blit encoder.
     let image = unsafe { object::body_ref::<Texture>(texture) };
     if image.is_texture_buffer() {
