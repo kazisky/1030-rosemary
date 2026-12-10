@@ -1337,6 +1337,23 @@ impl Gpu {
         }
     }
 
+    /// Seed the registry for a test which exercises the move itself, without
+    /// filling video memory until an allocation spills on its own.
+    #[cfg(test)]
+    pub(crate) fn register_promoted_for_test(&self, object: Id, kind: PromotedKind) {
+        self.register_promoted(object, kind);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sweep_promoted_for_test(&self) {
+        self.sweep_promoted();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_memory_can_take_for_test(&self, bytes: u64) -> bool {
+        self.device_memory_can_take(bytes)
+    }
+
     fn register_promoted(&self, object: Id, kind: PromotedKind) {
         let mut promoted = self.promoted.lock().expect("promoted resources");
         if promoted.contains_key(&(object as usize)) {

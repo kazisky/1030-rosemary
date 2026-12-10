@@ -875,6 +875,143 @@ fn a_private_buffer_is_filled_written_and_copied_by_the_device() {
     }
 }
 
+/// A resource the idle sweep returned to system memory moves back into device
+/// memory when the guest binds it again. The registry is seeded directly:
+/// filling video memory to make an allocation spill would test the card, not
+/// the move.
+#[test]
+fn a_demoted_buffer_is_promoted_when_bound_again() {
+    if !sdl3::isolated::run_here_with_env(&[
+        ("ROSEMARY_METAL_LOW_MEMORY", "1"),
+        ("ROSEMARY_METAL_HOST_MEMORY_FALLBACK", "1"),
+        ("ROSEMARY_METAL_IDLE_SECS", "0"),
+    ]) {
+        return;
+    }
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(gpu) = gpu_of(device) else {
+        return;
+    };
+    const LENGTH: usize = 4 << 20;
+    const PRIVATE: u64 = 2 << 4;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let buffer = new_buffer(device, std::ptr::null(), LENGTH, PRIVATE);
+        assert!(!buffer.is_null());
+        assert!(!object::body::<resource::Buffer>(buffer).inner.host_fallback);
+
+        gpu.register_promoted_for_test(buffer, gpu::PromotedKind::Buffer);
+        gpu.sweep_promoted_for_test();
+        assert!(
+            object::body::<resource::Buffer>(buffer).inner.host_fallback,
+            "the idle sweep should have returned the buffer to system memory"
+        );
+        if !gpu.device_memory_can_take_for_test(LENGTH as u64) {
+            objc::arc::release(buffer);
+            return;
+        }
+
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        set_buffer_at(encoder, buffer, 0, 0);
+        assert!(
+            !object::body::<resource::Buffer>(buffer).inner.host_fallback,
+            "binding the buffer should have moved it back into device memory"
+        );
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        objc::arc::release(buffer);
+    }
+}
+
+/// As [`a_demoted_buffer_is_promoted_when_bound_again`], for a texture: the
+/// views a render pass made are destroyed with the move, and the replacement
+/// is made from the description the texture was created with.
+#[test]
+fn a_demoted_texture_is_promoted_when_bound_again() {
+    if !sdl3::isolated::run_here_with_env(&[
+        ("ROSEMARY_METAL_LOW_MEMORY", "1"),
+        ("ROSEMARY_METAL_HOST_MEMORY_FALLBACK", "1"),
+        ("ROSEMARY_METAL_IDLE_SECS", "0"),
+    ]) {
+        return;
+    }
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(gpu) = gpu_of(device) else {
+        return;
+    };
+    const SIZE: u64 = 1024;
+    const BYTES: u64 = SIZE * SIZE * 4;
+    let texture = resource::new_texture(
+        gpu,
+        resource::TextureDescriptor {
+            texture_type: 2,
+            pixel_format: 70, // RGBA8Unorm
+            width: SIZE,
+            height: SIZE,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: 0,
+            usage: gpu::USAGE_SHADER_READ,
+        },
+    );
+    assert!(!texture.is_null());
+    // SAFETY: a texture this test made.
+    assert_eq!(
+        unsafe {
+            object::body::<resource::Texture>(texture)
+                .image
+                .host_fallback_bytes
+        },
+        0
+    );
+
+    gpu.register_promoted_for_test(texture, gpu::PromotedKind::Texture);
+    gpu.sweep_promoted_for_test();
+    // SAFETY: as above.
+    assert!(
+        unsafe {
+            object::body::<resource::Texture>(texture)
+                .image
+                .host_fallback_bytes
+        } >= 4 << 20,
+        "the idle sweep should have returned the texture to system memory"
+    );
+    if !gpu.device_memory_can_take_for_test(BYTES) {
+        objc::arc::release(texture);
+        return;
+    }
+
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        let (bind, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(encoder, "setTexture:atIndex:");
+        bind(encoder, sel, texture, 0);
+        assert_eq!(
+            object::body::<resource::Texture>(texture)
+                .image
+                .host_fallback_bytes,
+            0,
+            "binding the texture should have moved it back into device memory"
+        );
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        objc::arc::release(texture);
+    }
+}
+
 /// A large shared buffer is host pages the device imports as it uses them: a
 /// copy into it imports only the range it names and a binding the whole
 /// buffer, over pages a copy already imported. Each must see what the host

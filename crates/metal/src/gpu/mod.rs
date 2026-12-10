@@ -376,7 +376,7 @@ struct CachedBudget {
 /// What an object in [`Gpu::promoted`] is, which decides how it is returned to
 /// host memory.
 #[derive(Clone, Copy)]
-enum PromotedKind {
+pub(crate) enum PromotedKind {
     Buffer,
     Texture,
 }
