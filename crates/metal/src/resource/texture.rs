@@ -202,7 +202,9 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
         }
         // SAFETY: a buffer of this crate's, whose view is being destroyed.
         let buffer = unsafe { object::body::<Buffer>(texture.buffer) };
-        texture.gpu.forget_viewed_buffer(buffer.inner.buffer);
+        // The handle the view was made over, which a managed buffer reaches
+        // through its device copy rather than its host pages.
+        texture.gpu.forget_viewed_buffer(buffer.device_buffer());
         objc::arc::release(std::mem::replace(&mut texture.buffer, std::ptr::null_mut()));
         // SAFETY: the last reference owns all remaining Rust fields.
         unsafe { std::ptr::drop_in_place(texture as *mut Texture) };
@@ -1232,8 +1234,9 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
             return std::ptr::null_mut();
         }
     };
-    // Its handle cannot be replaced while this view sees through it.
-    gpu.note_viewed_buffer(buffer.inner.buffer);
+    // Its handle cannot be replaced while this view sees through it. A
+    // managed buffer's device copy is the handle the view was made over.
+    gpu.note_viewed_buffer(buffer.device_buffer());
     object::make(
         c"RosemaryMTLTexture",
         Texture {
