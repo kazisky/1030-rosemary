@@ -153,19 +153,19 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if !texture.is_null() {
-        // SAFETY: only a texture of this crate's is ever bound.
-        let body = unsafe { object::body::<Texture>(texture) };
-        body.promote(texture);
-    }
     if let Some(slot) = encoder.textures[STAGE].get_mut(index as usize) {
-        // Retained when it was bound here before.
+        // Retained when it was bound here before, so there is nothing to move.
         if *slot == texture {
             encoder.command().gpu.note_promoted_use(texture);
             return;
         }
         *slot = texture;
         encoder.dirty.insert(Table::Textures, STAGE, index as usize);
+    }
+    if !texture.is_null() {
+        // SAFETY: only a texture of this crate's is ever bound.
+        let body = unsafe { object::body::<Texture>(texture) };
+        body.promote(texture);
     }
     // The reference is taken before any later bind reads the image through
     // this object, so a squeeze cannot swap it while the draw is recorded.
