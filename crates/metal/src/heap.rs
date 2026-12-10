@@ -69,15 +69,32 @@ fn default_block(capacity: u64) -> u64 {
     block_override().unwrap_or_else(|| scaled_block(capacity, crate::gpu::low_memory()))
 }
 
-/// The largest image block class a heap may use: the explicit override, or the
-/// profile's ceiling. A request above it gets a block of exactly its size, so
-/// a small card neither rounds a texture up into a block it cannot spare nor
-/// leaves a large hole in a shared one.
+/// `ROSEMARY_METAL_IMAGE_BLOCK_MB` sets the image block ceiling on its own,
+/// without the rest of the low-memory profile. A guest with many differently
+/// sized textures can fragment a large class block while a small card cannot
+/// spare the waste, yet the profile's other defaults may cost frame pacing.
+#[inline(always)]
+fn image_block_override() -> Option<u64> {
+    #[dynamic]
+    static SIZE: Option<u64> = std::env::var("ROSEMARY_METAL_IMAGE_BLOCK_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|mib| (mib << 20).clamp(MIN_BLOCK, MAX_BLOCK));
+
+    *SIZE
+}
+
+/// The largest image block class a heap may use: the explicit overrides, or
+/// the profile's ceiling. A request above it gets a block of exactly its size,
+/// so a small card neither rounds a texture up into a block it cannot spare
+/// nor leaves a large hole in a shared one.
 fn image_block_ceiling(low_memory: bool) -> u64 {
-    block_override().unwrap_or(match low_memory {
-        true => LOW_MEMORY_IMAGE_BLOCK,
-        false => MAX_SCALED_BLOCK,
-    })
+    image_block_override()
+        .or_else(block_override)
+        .unwrap_or(match low_memory {
+            true => LOW_MEMORY_IMAGE_BLOCK,
+            false => MAX_SCALED_BLOCK,
+        })
 }
 
 /// The smallest image block class which can hold `size` and is no larger than
