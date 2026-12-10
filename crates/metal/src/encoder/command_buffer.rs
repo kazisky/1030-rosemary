@@ -151,6 +151,7 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         for pool in command.occlusion.take_pools() {
             gpu.release_occlusion_pool(pool);
         }
+        gpu.release_device_readers(command.retained.iter().map(|object| object.as_id()));
         command.retained.clear();
         for drawable in command.presents.drain(..) {
             crate::present::complete(drawable.as_id());

@@ -210,8 +210,10 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
     let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
         return;
     };
-    // The reference comes before the handle is read, so a squeeze cannot swap
-    // the buffer while this draw still names it.
+    // A spilled buffer moves back before the reference is taken, so the handle
+    // read below is the one this draw names.
+    // SAFETY: only a buffer of this crate's is ever bound.
+    unsafe { object::body::<Buffer>(indirect) }.promote(indirect);
     encoder.command().retain(indirect);
     encoder.command().gpu.note_promoted_use(indirect);
     // SAFETY: only a buffer of this crate's is ever bound.
@@ -255,6 +257,7 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
         )
     };
     // As for `-drawPrimitives:indirectBuffer:`.
+    unsafe { object::body::<Buffer>(indirect) }.promote(indirect);
     encoder.command().retain(indirect);
     encoder.command().gpu.note_promoted_use(indirect);
     // SAFETY: only a buffer of this crate's is ever bound.
@@ -275,6 +278,7 @@ unsafe fn bind_index_buffer(
     index_offset: u64,
 ) {
     // The reference comes before the handle is read, as for an indirect draw.
+    unsafe { object::body::<Buffer>(index_buffer) }.promote(index_buffer);
     encoder.command().retain(index_buffer);
     encoder.command().gpu.note_promoted_use(index_buffer);
     // SAFETY: the caller guarantees the buffer's class.

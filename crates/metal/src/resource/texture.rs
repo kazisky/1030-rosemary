@@ -647,12 +647,15 @@ pub(super) unsafe extern "C" fn replace_region(
     // The handle is read under the pin, and the reference keeps a sweep from
     // moving the image until the copy is recorded into the batch.
     let (image, aspect, heap, retained) = {
-        let _pin = texture.gpu.pin_resources();
+        let mut pin = texture.gpu.pin_resources();
+        let retained = objc::arc::retain(receiver);
+        pin.add(receiver);
+        drop(pin);
         (
             texture.image.image,
             texture.image.aspect,
             texture.image.placement.as_deref(),
-            objc::arc::retain(receiver),
+            retained,
         )
     };
     let result = texture.gpu.defer(|gpu, batch| {
@@ -694,6 +697,7 @@ pub(super) unsafe extern "C" fn replace_region(
     if let Err(reason) = result {
         gpu::trace(format!("replaceRegion: copy failed: {reason}"));
     }
+    texture.gpu.release_device_readers([receiver]);
     objc::arc::release(retained);
 }
 
@@ -724,6 +728,7 @@ impl Drop for TextureReadbackOwner {
         if let Some(staging) = self.staging.take() {
             self.gpu.release_staging_buffer(staging);
         }
+        self.gpu.release_device_readers([self.texture as Id]);
         objc::arc::release(self.texture as Id);
     }
 }
@@ -833,8 +838,11 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
     // The handle is read under the pin, and the reference is held until the
     // read-back completes, so a sweep cannot move the image in between.
     let (vk_image, gpu, retained) = {
-        let _pin = texture.gpu.pin_resources();
-        (image.image, texture.gpu, objc::arc::retain(receiver))
+        let mut pin = texture.gpu.pin_resources();
+        let retained = objc::arc::retain(receiver);
+        pin.add(receiver);
+        drop(pin);
+        (image.image, texture.gpu, retained)
     };
     let staging = std::sync::Arc::new(std::sync::Mutex::new(TextureReadbackOwner {
         gpu,

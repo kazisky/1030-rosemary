@@ -878,7 +878,9 @@ fn a_private_buffer_is_filled_written_and_copied_by_the_device() {
 /// A resource the idle sweep returned to system memory moves back into device
 /// memory when the guest binds it again. The registry is seeded directly:
 /// filling video memory to make an allocation spill would test the card, not
-/// the move.
+/// the move. At 1 MiB it is also smaller than the large-allocation hint, which
+/// only decides when an allocation spills, not whether one may come back, and
+/// the guest keeps a second reference as a cache would.
 #[test]
 fn a_demoted_buffer_is_promoted_when_bound_again() {
     if !sdl3::isolated::run_here_with_env(&[
@@ -894,13 +896,16 @@ fn a_demoted_buffer_is_promoted_when_bound_again() {
     let Some(gpu) = gpu_of(device) else {
         return;
     };
-    const LENGTH: usize = 4 << 20;
+    const LENGTH: usize = 1 << 20;
     const PRIVATE: u64 = 2 << 4;
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
         let buffer = new_buffer(device, std::ptr::null(), LENGTH, PRIVATE);
         assert!(!buffer.is_null());
         assert!(!object::body::<resource::Buffer>(buffer).inner.host_fallback);
+        // A cache's own reference, which the guest code would hold beside the
+        // one it binds. Older logic treated it as a command buffer recording.
+        let cached = objc::arc::retain(buffer);
 
         gpu.register_promoted_for_test(buffer, gpu::PromotedKind::Buffer);
         gpu.sweep_promoted_for_test();
@@ -909,6 +914,7 @@ fn a_demoted_buffer_is_promoted_when_bound_again() {
             "the idle sweep should have returned the buffer to system memory"
         );
         if !gpu.device_memory_can_take_for_test(LENGTH as u64) {
+            objc::arc::release(cached);
             objc::arc::release(buffer);
             return;
         }
@@ -924,6 +930,7 @@ fn a_demoted_buffer_is_promoted_when_bound_again() {
         send_void(encoder, "endEncoding");
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
+        objc::arc::release(cached);
         objc::arc::release(buffer);
     }
 }
@@ -946,7 +953,7 @@ fn a_demoted_texture_is_promoted_when_bound_again() {
     let Some(gpu) = gpu_of(device) else {
         return;
     };
-    const SIZE: u64 = 1024;
+    const SIZE: u64 = 512;
     const BYTES: u64 = SIZE * SIZE * 4;
     let texture = resource::new_texture(
         gpu,
@@ -973,6 +980,8 @@ fn a_demoted_texture_is_promoted_when_bound_again() {
         },
         0
     );
+    // A cache's own reference, as in the buffer test.
+    let cached = objc::arc::retain(texture);
 
     gpu.register_promoted_for_test(texture, gpu::PromotedKind::Texture);
     gpu.sweep_promoted_for_test();
@@ -982,10 +991,11 @@ fn a_demoted_texture_is_promoted_when_bound_again() {
             object::body::<resource::Texture>(texture)
                 .image
                 .host_fallback_bytes
-        } >= 4 << 20,
+        } >= 1 << 20,
         "the idle sweep should have returned the texture to system memory"
     );
     if !gpu.device_memory_can_take_for_test(BYTES) {
+        objc::arc::release(cached);
         objc::arc::release(texture);
         return;
     }
@@ -1008,6 +1018,7 @@ fn a_demoted_texture_is_promoted_when_bound_again() {
         send_void(encoder, "endEncoding");
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
+        objc::arc::release(cached);
         objc::arc::release(texture);
     }
 }

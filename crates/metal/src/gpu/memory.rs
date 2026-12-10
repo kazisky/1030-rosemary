@@ -58,10 +58,13 @@ const BUDGET_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
 /// to the level the guest left rather than the one it is on.
 const IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// Only a resource this large is worth moving: the copy costs more than the
-/// device memory a small one would save, and the budget exists for the large
-/// allocations which cause the failed-allocation churn.
-const PROMOTE_MIN_ALLOCATION: u64 = BUDGET_MIN_ALLOCATION;
+/// A spilled resource is moved back whenever there is room, down to this size.
+/// The budget check already keeps the headroom a move needs, so the floor only
+/// keeps trivially small resources (a few vertex constants) from paying for an
+/// allocation of their own. It cannot be the pre-spill threshold: most spilled
+/// textures are below it, and leaving those in system memory is what makes a
+/// sampled texture slow for the rest of the session.
+const PROMOTE_MIN_ALLOCATION: u64 = 64 << 10;
 
 /// `ROSEMARY_METAL_IDLE_SECS` overrides how long an unused promoted resource
 /// or pooled image is kept. Zero frees at the first sweep.
@@ -1297,9 +1300,25 @@ impl Gpu {
     }
 
     /// Hold off a resource move while a bind claims the object it is about to
-    /// read a handle from.
-    pub(crate) fn pin_resources(&self) -> MutexGuard<'_, ()> {
+    /// read a handle from, and count references command buffers and one-shot
+    /// readbacks hold until the device has finished with a recorded handle.
+    pub(crate) fn pin_resources(&self) -> MutexGuard<'_, DeviceReaders> {
         self.pin.lock().expect("resource pin")
+    }
+
+    /// Whether a command buffer or one-shot readback still holds `object`, and
+    /// so recorded a handle which must not be replaced yet.
+    pub(crate) fn has_device_readers(&self, object: Id) -> bool {
+        self.pin_resources().contains(object)
+    }
+
+    /// Release the references `objects` held, once the work which recorded
+    /// their handles has completed or will never run.
+    pub(crate) fn release_device_readers<I: IntoIterator<Item = Id>>(&self, objects: I) {
+        let mut pin = self.pin_resources();
+        for object in objects {
+            pin.remove(object);
+        }
     }
 
     /// Whether `bytes` could be taken back into a device-local heap now. The
@@ -1506,20 +1525,32 @@ impl Gpu {
         if !buffer.host_fallback
             || buffer.placement.is_some()
             || buffer.length < PROMOTE_MIN_ALLOCATION
-            || self.buffer_has_view(buffer.buffer)
         {
+            return false;
+        }
+        let kib = buffer.length >> 10;
+        if self.buffer_has_view(buffer.buffer) {
+            trace_once(format!(
+                "buffer of {kib} KiB stays in system memory: a view names it"
+            ));
             return false;
         }
         let Ok(_mover) = self.mover.try_lock() else {
             return false;
         };
         if !buffer.host_fallback || !self.device_memory_can_take(buffer.length) {
+            trace_once(format!(
+                "buffer of {kib} KiB stays in system memory: no device memory budget"
+            ));
             return false;
         }
-        // A command buffer or a view retains every object it references. One
-        // reference is the guest's alone, so nothing recorded names the handle
-        // about to be replaced.
-        if objc::arc::retain_count(object) != 1 {
+        // A command buffer or one-shot readback holds a reference to every
+        // object it reads a handle from. One held here means a handle recorded
+        // by work not yet finished would be replaced.
+        if self.has_device_readers(object) {
+            trace_once(format!(
+                "buffer of {kib} KiB stays in system memory: a command buffer still names it"
+            ));
             return false;
         }
         let replacement = match self.create_private_buffer(buffer.length, Fill::Overwritten) {
@@ -1556,16 +1587,19 @@ impl Gpu {
             // A bind which claims the object holds `pin` too, so it either
             // retained before this check or reads the new handle after the
             // swap, never the old one.
-            let _pin = self.pin.lock().expect("resource pin");
+            let pin = self.pin_resources();
             // A view made since the check above sees through the handle about
             // to go, so it cannot move either.
-            if objc::arc::retain_count(object) != 1 || self.buffer_has_view(buffer.buffer) {
-                drop(_pin);
+            if pin.contains(object) || self.buffer_has_view(buffer.buffer) {
+                drop(pin);
                 self.destroy_buffer(replacement);
+                trace_once(format!(
+                    "buffer of {kib} KiB stays in system memory: a command buffer just named it"
+                ));
                 return false;
             }
             let old = std::mem::replace(buffer, replacement);
-            drop(_pin);
+            drop(pin);
             self.destroy_buffer(old);
         }
         self.register_promoted(object, PromotedKind::Buffer);
@@ -1609,18 +1643,17 @@ impl Gpu {
             return false;
         }
         {
-            let _pin = self.pin.lock().expect("resource pin");
-            // The guest still holds it, and a command buffer which bound it
-            // would make this three. A view would too.
-            if objc::arc::retain_count(entry.object as Id) != 2
-                || self.buffer_has_view(buffer.buffer)
-            {
-                drop(_pin);
+            let pin = self.pin_resources();
+            // A command buffer which named it, or a view which sees through
+            // it, would keep the handle in use. The guest's own references do
+            // not: it may rebind the resource, which promotes it again.
+            if pin.contains(entry.object as Id) || self.buffer_has_view(buffer.buffer) {
+                drop(pin);
                 self.destroy_buffer(replacement);
                 return false;
             }
             let old = std::mem::replace(buffer, replacement);
-            drop(_pin);
+            drop(pin);
             self.destroy_buffer(old);
         }
         trace(format!(
@@ -1646,14 +1679,29 @@ impl Gpu {
         {
             return false;
         }
+        let kib = image.host_fallback_bytes >> 10;
+        if image.host_fallback_bytes == 0 {
+            return false;
+        }
         let Ok(_mover) = self.mover.try_lock() else {
             return false;
         };
-        if image.host_fallback_bytes == 0
-            || !self.device_memory_can_take(image.host_fallback_bytes)
-            || self.image_has_view(image.image)
-            || objc::arc::retain_count(object) != 1
-        {
+        if !self.device_memory_can_take(image.host_fallback_bytes) {
+            trace_once(format!(
+                "texture of {kib} KiB stays in system memory: no device memory budget"
+            ));
+            return false;
+        }
+        if self.image_has_view(image.image) {
+            trace_once(format!(
+                "texture of {kib} KiB stays in system memory: a view names it"
+            ));
+            return false;
+        }
+        if self.has_device_readers(object) {
+            trace_once(format!(
+                "texture of {kib} KiB stays in system memory: a command buffer still names it"
+            ));
             return false;
         }
         let bytes = image.host_fallback_bytes;
@@ -1692,19 +1740,22 @@ impl Gpu {
             return false;
         }
         {
-            let _pin = self.pin.lock().expect("resource pin");
+            let pin = self.pin_resources();
             // No command buffer or view may still name the image, and no view
             // may see through it, now that the pin is held.
-            if objc::arc::retain_count(object) != 1 || self.image_has_view(image.image) {
-                drop(_pin);
+            if pin.contains(object) || self.image_has_view(image.image) {
+                drop(pin);
                 self.destroy_image(replacement);
+                trace_once(format!(
+                    "texture of {kib} KiB stays in system memory: a command buffer just named it"
+                ));
                 return false;
             }
             // The views see through the image about to go; nothing recorded
-            // names one, or the retain count would have been higher.
+            // names one, or the reader count would have been higher.
             self.destroy_attachment_views(views);
             let old = std::mem::replace(image, replacement);
-            drop(_pin);
+            drop(pin);
             self.destroy_image(old);
         }
         self.register_promoted(object, PromotedKind::Texture);
@@ -1759,19 +1810,18 @@ impl Gpu {
             return false;
         }
         {
-            let _pin = self.pin.lock().expect("resource pin");
-            // The guest still holds it, and a command buffer which bound it
-            // would make this three. A view would too, and see through the
-            // image about to go.
-            if objc::arc::retain_count(entry.object as Id) != 2 || self.image_has_view(image.image)
-            {
-                drop(_pin);
+            let pin = self.pin_resources();
+            // A command buffer which named it, or a view which sees through
+            // it, keeps the handle in use. The guest's own references do not:
+            // binding it again promotes it if there is room.
+            if pin.contains(entry.object as Id) || self.image_has_view(image.image) {
+                drop(pin);
                 self.destroy_image(replacement);
                 return false;
             }
             self.destroy_attachment_views(views);
             let old = std::mem::replace(image, replacement);
-            drop(_pin);
+            drop(pin);
             self.destroy_image(old);
         }
         trace(format!(
@@ -1801,44 +1851,46 @@ impl Gpu {
         };
         let mut keep = Vec::new();
         for mut entry in entries {
-            match objc::arc::retain_count(entry.object as Id) {
-                // The registry held the last reference: the guest is done with
-                // it, and releasing that reference runs its deallocation.
-                0 | 1 => objc::arc::release(entry.object as Id),
-                // A command buffer or a view still holds it, so it is not
-                // idle however long ago it was last bound.
-                count if count != 2 => keep.push(entry),
-                _ if now.saturating_sub(entry.last_used) < idle => keep.push(entry),
-                _ => {
-                    let demoted = match entry.kind {
-                        PromotedKind::Buffer => {
-                            // SAFETY: the registry holds a reference, and a
-                            // bind cannot hold one (it would make three).
-                            let body = unsafe {
-                                object::body::<crate::resource::Buffer>(entry.object as Id)
-                            };
-                            !self.buffer_has_view(body.inner.buffer)
-                                && self.demote_buffer(&entry, &mut body.inner)
-                        }
-                        PromotedKind::Texture => {
-                            // SAFETY: as above; a texture view would make the
-                            // count three, so none sees through this image.
-                            let body = unsafe {
-                                object::body::<crate::resource::Texture>(entry.object as Id)
-                            };
-                            body.demote(&entry)
-                        }
-                    };
-                    if demoted {
-                        objc::arc::release(entry.object as Id);
-                        crate::stats::count(crate::stats::Counter::Demoted);
-                    } else {
-                        // A demotion which could not proceed waits another
-                        // idle period rather than retrying on every tick.
-                        entry.last_used = now;
-                        keep.push(entry);
-                    }
+            let object = entry.object as Id;
+            // A command buffer still naming it keeps it in use, however long
+            // ago the guest last bound it.
+            if self.has_device_readers(object) {
+                keep.push(entry);
+                continue;
+            }
+            // The registry held the last reference: the guest is done with it,
+            // and releasing that reference runs its deallocation.
+            if objc::arc::retain_count(object) <= 1 {
+                objc::arc::release(object);
+                continue;
+            }
+            if now.saturating_sub(entry.last_used) < idle {
+                keep.push(entry);
+                continue;
+            }
+            let demoted = match entry.kind {
+                PromotedKind::Buffer => {
+                    // SAFETY: the registry holds a reference, and nothing
+                    // recorded names the buffer (it would be a reader).
+                    let body = unsafe { object::body::<crate::resource::Buffer>(object) };
+                    !self.buffer_has_view(body.inner.buffer)
+                        && self.demote_buffer(&entry, &mut body.inner)
                 }
+                PromotedKind::Texture => {
+                    // SAFETY: as above; a texture view would have been caught
+                    // by `image_has_view` or the reader count.
+                    let body = unsafe { object::body::<crate::resource::Texture>(object) };
+                    body.demote(&entry)
+                }
+            };
+            if demoted {
+                objc::arc::release(object);
+                crate::stats::count(crate::stats::Counter::Demoted);
+            } else {
+                // A demotion which could not proceed waits another idle
+                // period rather than retrying on every tick.
+                entry.last_used = now;
+                keep.push(entry);
             }
         }
         if keep.is_empty() {

@@ -241,7 +241,8 @@ pub struct Gpu {
     mover: Mutex<()>,
     /// Held by a bind while it claims an object, and by a move while it swaps
     /// the object's handle, so a bind never captures a handle being replaced.
-    pin: Mutex<()>,
+    /// The reader counts travel with it, so a move sees every recorded use.
+    pin: Mutex<DeviceReaders>,
     /// Images and buffers a texture view looks through, with how many views
     /// there are. Their handle cannot be replaced while a view lives, so a
     /// resource with one is never moved.
@@ -397,6 +398,34 @@ pub(crate) struct PromotedResource {
     kind: PromotedKind,
     /// When a bind last used it, from the device's monotonic clock.
     last_used: u64,
+}
+
+/// The resources command buffers and one-shot readbacks hold until the device
+/// has finished with the handle each recorded, with how many references there
+/// are. Guarded by the same mutex as the resource pin, so a reader and a move
+/// can never interleave: a move which sees none may replace the handle.
+#[derive(Default)]
+pub(crate) struct DeviceReaders(HashMap<usize, usize>);
+
+impl DeviceReaders {
+    pub(crate) fn add(&mut self, object: Id) {
+        *self.0.entry(object as usize).or_default() += 1;
+    }
+
+    pub(crate) fn remove(&mut self, object: Id) {
+        let key = object as usize;
+        match self.0.get_mut(&key) {
+            Some(1) => {
+                self.0.remove(&key);
+            }
+            Some(count) => *count -= 1,
+            None => {}
+        }
+    }
+
+    pub(crate) fn contains(&self, object: Id) -> bool {
+        self.0.contains_key(&(object as usize))
+    }
 }
 
 /// What importing a dma-buf as an image takes.
@@ -1250,7 +1279,7 @@ impl Gpu {
             promoted: Mutex::new(HashMap::new()),
             promoted_count: AtomicUsize::new(0),
             mover: Mutex::new(()),
-            pin: Mutex::new(()),
+            pin: Mutex::new(DeviceReaders::default()),
             viewed_images: Mutex::new(HashMap::new()),
             viewed_buffers: Mutex::new(HashMap::new()),
             private_images: std::array::from_fn(|_| OnceLock::new()),

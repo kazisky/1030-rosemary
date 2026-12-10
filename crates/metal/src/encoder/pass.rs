@@ -1199,6 +1199,16 @@ pub(super) fn record_pass_defaults(
     }
 }
 
+/// Move a spilled attachment back into device memory before its pass reads
+/// it. A view of another object's image is not this object's to move.
+fn promote_attachment(texture: Id) {
+    if texture.is_null() || !object::is_kind(texture, c"RosemaryMTLTexture") {
+        return;
+    }
+    // SAFETY: a texture of this crate's, as for the reference taken below.
+    unsafe { object::body::<Texture>(texture) }.promote(texture);
+}
+
 /// Begin the pass `descriptor` describes on `encoder_object`'s command
 /// buffer. A parallel encoder's pass is begun for secondary command buffers,
 /// so nothing else is recorded into it here.
@@ -1211,6 +1221,19 @@ pub(crate) fn begin_render_pass(
     let encoder = unsafe { object::body::<Encoder>(encoder_object) };
     let command = encoder.command();
     let gpu = command.gpu;
+
+    // A spilled attachment moves back before anything retains it: the
+    // reference below names a handle which must not then be replaced.
+    for color in &descriptor.colors {
+        for texture in [color.texture, color.resolve_texture] {
+            promote_attachment(texture);
+        }
+    }
+    for attachment in [&descriptor.depth, &descriptor.stencil] {
+        for texture in [attachment.texture, attachment.resolve_texture] {
+            promote_attachment(texture);
+        }
+    }
 
     // Gathered below, which reads each attachment's image and makes views of
     // it, so hold every one first: a sweep must not move one mid-gather.

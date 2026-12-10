@@ -273,6 +273,8 @@ impl Submission {
                 .event_waits_in_flight
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+        self.gpu
+            .release_device_readers(self.retained.iter().map(|object| object.as_id()));
         self.retained.clear();
         if !self.split_buffers.is_empty() {
             // SAFETY: the submission finished, or never reached the queue,
