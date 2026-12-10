@@ -471,9 +471,15 @@ pub(crate) struct ClearColor {
 
 impl CommandBuffer {
     pub(super) fn retain(&mut self, object: Id) {
-        if !object.is_null() && self.retained_set.insert(object as usize) {
-            self.retained.push(OwnedObjcRef::retain(object));
+        if object.is_null() || self.retained_set.contains(&(object as usize)) {
+            return;
         }
+        // A resource move swaps a handle under this same lock. Taking the
+        // reference here means the handle the caller reads next is either the
+        // one it had or the replacement, never one about to be destroyed.
+        let _pin = self.gpu.pin_resources();
+        self.retained_set.insert(object as usize);
+        self.retained.push(OwnedObjcRef::retain(object));
     }
 
     /// A set this command buffer already wrote with exactly `entries`.

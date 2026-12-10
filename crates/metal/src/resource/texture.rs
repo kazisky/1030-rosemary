@@ -12,7 +12,7 @@ pub(crate) struct Texture {
     /// One view per mip level and array slice a render pass has attached,
     /// made on first use. A texture usually has one and a blur pyramid has one
     /// per level, so this is a short list rather than a map.
-    attachment_views: Mutex<Vec<((u32, u32), vk::ImageView)>>,
+    attachment_views: gpu::AttachmentViews,
     /// A texture buffer's view of its buffer's memory, and that buffer,
     /// retained; null for a texture with an image.
     pub texel_view: vk::BufferView,
@@ -49,6 +49,45 @@ impl Texture {
     /// Whether this is a view of a buffer's memory, which has no image.
     pub fn is_texture_buffer(&self) -> bool {
         self.texel_view != vk::BufferView::null()
+    }
+
+    /// Move a spilled image back into device memory when this texture is bound.
+    /// A view or a texture buffer's image belongs to another object and is not
+    /// this one's to move.
+    pub(crate) fn promote(&mut self, object: Id) -> bool {
+        let Some(description) = self.pool_description else {
+            return false;
+        };
+        if !self.parent.is_null()
+            || self.texel_view != vk::BufferView::null()
+            || self.image.host_fallback_bytes == 0
+        {
+            return false;
+        }
+        // The views belong to the image about to go; the move destroys them
+        // once it holds the pin and has checked nothing else is using them.
+        self.gpu.promote_image(
+            object,
+            &mut self.image,
+            &description,
+            &self.attachment_views,
+        )
+    }
+
+    /// Return a promoted image to system memory once its guest has stopped
+    /// using it for long enough.
+    pub(crate) fn demote(&mut self, entry: &crate::gpu::PromotedResource) -> bool {
+        let Some(description) = self.pool_description else {
+            return false;
+        };
+        if !self.parent.is_null()
+            || self.texel_view != vk::BufferView::null()
+            || self.image.host_fallback_bytes > 0
+        {
+            return false;
+        }
+        self.gpu
+            .demote_image(entry, &mut self.image, &description, &self.attachment_views)
     }
 
     /// The bytes `-[MTLDevice currentAllocatedSize]` counts this texture as.
@@ -161,6 +200,9 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
                     .destroy_buffer_view(texture.texel_view, None)
             };
         }
+        // SAFETY: a buffer of this crate's, whose view is being destroyed.
+        let buffer = unsafe { object::body::<Buffer>(texture.buffer) };
+        texture.gpu.forget_viewed_buffer(buffer.inner.buffer);
         objc::arc::release(std::mem::replace(&mut texture.buffer, std::ptr::null_mut()));
         // SAFETY: the last reference owns all remaining Rust fields.
         unsafe { std::ptr::drop_in_place(texture as *mut Texture) };
@@ -600,9 +642,17 @@ pub(super) unsafe extern "C" fn replace_region(
     // A buffer offset of a copy into an image must be a whole number of texel
     // blocks, and of four bytes for a depth/stencil one.
     let alignment = lcm(texel.max(1), 16);
-    let image = texture.image.image;
-    let aspect = texture.image.aspect;
-    let heap = texture.image.placement.as_deref();
+    // The handle is read under the pin, and the reference keeps a sweep from
+    // moving the image until the copy is recorded into the batch.
+    let (image, aspect, heap, retained) = {
+        let _pin = texture.gpu.pin_resources();
+        (
+            texture.image.image,
+            texture.image.aspect,
+            texture.image.placement.as_deref(),
+            objc::arc::retain(receiver),
+        )
+    };
     let result = texture.gpu.defer(|gpu, batch| {
         let (buffer, offset) = batch.stage(gpu, source, alignment)?;
         batch.touch_subresource(gpu, image, heap, checked.level, checked.slice);
@@ -642,6 +692,7 @@ pub(super) unsafe extern "C" fn replace_region(
     if let Err(reason) = result {
         gpu::trace(format!("replaceRegion: copy failed: {reason}"));
     }
+    objc::arc::release(retained);
 }
 
 /// `-[MTLTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:]`: the
@@ -777,11 +828,16 @@ pub(super) unsafe extern "C" fn get_bytes_slice(
             height: checked.size[1],
             depth: checked.size[2],
         });
-    let (vk_image, gpu) = (image.image, texture.gpu);
+    // The handle is read under the pin, and the reference is held until the
+    // read-back completes, so a sweep cannot move the image in between.
+    let (vk_image, gpu, retained) = {
+        let _pin = texture.gpu.pin_resources();
+        (image.image, texture.gpu, objc::arc::retain(receiver))
+    };
     let staging = std::sync::Arc::new(std::sync::Mutex::new(TextureReadbackOwner {
         gpu,
         staging: Some(staging),
-        texture: objc::arc::retain(receiver) as usize,
+        texture: retained as usize,
     }));
     let result = gpu.one_shot_owned(
         std::sync::Arc::clone(&staging),
@@ -1054,6 +1110,9 @@ fn texture_view(
     };
     let base_level = texture.image.base_level + levels.location as u32;
     let base_layer = texture.image.base_layer + slices.location as u32;
+    // The view names the image, so the parent cannot move until the view is
+    // made and noted.
+    let _pin = texture.gpu.pin_resources();
     let image = match texture.gpu.create_texture_view(
         &texture.image,
         format,
@@ -1155,6 +1214,9 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
         return std::ptr::null_mut();
     }
     let gpu = buffer.gpu;
+    // The view names the buffer, so the buffer cannot move until the view is
+    // made and noted.
+    let _pin = gpu.pin_resources();
     // A binding has no stated extent, so the device sees the whole buffer.
     let info = vk::BufferViewCreateInfo::default()
         .buffer(buffer.device_buffer())
@@ -1170,6 +1232,8 @@ pub(super) unsafe extern "C" fn buffer_new_texture(
             return std::ptr::null_mut();
         }
     };
+    // Its handle cannot be replaced while this view sees through it.
+    gpu.note_viewed_buffer(buffer.inner.buffer);
     object::make(
         c"RosemaryMTLTexture",
         Texture {

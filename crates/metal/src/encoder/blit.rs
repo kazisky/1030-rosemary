@@ -80,6 +80,12 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
+    // Metal retains both, and the references must come before their handles
+    // are read so a squeeze cannot swap one while the copy is recorded.
+    command.retain(source);
+    command.retain(destination);
+    command.gpu.note_promoted_use(source);
+    command.gpu.note_promoted_use(destination);
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -113,8 +119,6 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
             .device
             .cmd_copy_buffer(command.command_buffer, from, to, &[region]);
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,6 +188,12 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
+    // Metal retains both, and the references must come before their handles
+    // are read so a squeeze cannot swap one while the copy is recorded.
+    command.retain(source);
+    command.retain(destination);
+    command.gpu.note_promoted_use(source);
+    command.gpu.note_promoted_use(destination);
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -253,8 +263,6 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,6 +318,12 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
+    // Metal retains both, and the references must come before their handles
+    // are read so a squeeze cannot swap one while the copy is recorded.
+    command.retain(source);
+    command.retain(destination);
+    command.gpu.note_promoted_use(source);
+    command.gpu.note_promoted_use(destination);
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -379,8 +393,6 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,6 +415,12 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
+    // Metal retains both, and the references must come before their handles
+    // are read so a squeeze cannot swap one while the copy is recorded.
+    command.retain(source);
+    command.retain(destination);
+    command.gpu.note_promoted_use(source);
+    command.gpu.note_promoted_use(destination);
     // SAFETY: only textures of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -485,8 +503,6 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 /// `-generateMipmapsForTexture:`: a chain of halving blits, which is what
@@ -498,6 +514,9 @@ pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, textur
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
+    // The reference comes before the image is read, as for a copy.
+    command.retain(texture);
+    command.gpu.note_promoted_use(texture);
     // SAFETY: only a texture of this crate's reaches a blit encoder.
     let image = unsafe { object::body_ref::<Texture>(texture) };
     if image.is_texture_buffer() {
@@ -563,7 +582,6 @@ pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, textur
         width = next_width;
         height = next_height;
     }
-    command.retain(texture);
 }
 
 fn wait_for_previous_blit(command: &CommandBuffer) {

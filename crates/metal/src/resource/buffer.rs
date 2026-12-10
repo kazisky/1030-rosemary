@@ -83,6 +83,15 @@ impl Buffer {
         self.host.as_ref()
     }
 
+    /// Move a spilled private buffer back into device memory when it is bound
+    /// again. A host-page buffer has no device allocation of its own to move.
+    pub(crate) fn promote(&mut self, object: Id) -> bool {
+        if self.host.is_some() || !self.inner.host_fallback || self.inner.placement.is_some() {
+            return false;
+        }
+        self.gpu.promote_buffer(object, &mut self.inner)
+    }
+
     /// The buffer the device sees all of this one through, for a use whose
     /// extent no call states.
     pub(crate) fn device_buffer(&self) -> vk::Buffer {

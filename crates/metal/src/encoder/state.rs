@@ -45,35 +45,41 @@ pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
     encoder.dirty.insert(Table::Buffers, STAGE, index as usize);
-    let Some(slot) = encoder.buffers[STAGE].get_mut(index as usize) else {
+    if index as usize >= encoder.buffers[STAGE].len() {
         // Metal retains what an encoder binds, and a guest is entitled to
         // release its own reference the moment the call returns. The command
         // buffer's reference outlives the work the binding is recorded into.
         encoder.command().retain(buffer);
         return;
-    };
+    }
     // A guest rebinds the same buffer at a new offset far more often than it
     // binds another; the command buffer retained it when it was first bound.
-    if slot.object == buffer && !buffer.is_null() {
+    if encoder.buffers[STAGE][index as usize].object == buffer && !buffer.is_null() {
+        let slot = &mut encoder.buffers[STAGE][index as usize];
         slot.offset = offset;
         slot.uploaded = false;
+        encoder.command().gpu.note_promoted_use(buffer);
         return;
     }
-    *slot = if buffer.is_null() {
-        BufferBinding::default()
-    } else {
-        // SAFETY: only a buffer of this crate's is ever bound.
-        let body = unsafe { object::body::<Buffer>(buffer) };
-        BufferBinding {
-            buffer: body.device_buffer(),
-            offset,
-            end: body.inner.length,
-            range: vk::WHOLE_SIZE,
-            uploaded: false,
-            object: buffer,
-        }
-    };
+    if buffer.is_null() {
+        encoder.buffers[STAGE][index as usize] = BufferBinding::default();
+        return;
+    }
+    // SAFETY: only a buffer of this crate's is ever bound.
+    let body = unsafe { object::body::<Buffer>(buffer) };
+    body.promote(buffer);
+    // The command buffer's reference is taken before the handle is read, so a
+    // squeeze which would demote the buffer cannot swap it in between.
     encoder.command().retain(buffer);
+    encoder.command().gpu.note_promoted_use(buffer);
+    encoder.buffers[STAGE][index as usize] = BufferBinding {
+        buffer: body.device_buffer(),
+        offset,
+        end: body.inner.length,
+        range: vk::WHOLE_SIZE,
+        uploaded: false,
+        object: buffer,
+    };
 }
 
 /// `-setBytes:length:atIndex:` and its per-stage spellings.
@@ -147,15 +153,24 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
 ) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { object::body::<Encoder>(receiver) };
+    if !texture.is_null() {
+        // SAFETY: only a texture of this crate's is ever bound.
+        let body = unsafe { object::body::<Texture>(texture) };
+        body.promote(texture);
+    }
     if let Some(slot) = encoder.textures[STAGE].get_mut(index as usize) {
         // Retained when it was bound here before.
         if *slot == texture {
+            encoder.command().gpu.note_promoted_use(texture);
             return;
         }
         *slot = texture;
         encoder.dirty.insert(Table::Textures, STAGE, index as usize);
     }
+    // The reference is taken before any later bind reads the image through
+    // this object, so a squeeze cannot swap it while the draw is recorded.
     encoder.command().retain(texture);
+    encoder.command().gpu.note_promoted_use(texture);
     encoder.note_read(texture);
 }
 

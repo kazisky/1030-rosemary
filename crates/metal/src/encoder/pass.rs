@@ -1212,6 +1212,21 @@ pub(crate) fn begin_render_pass(
     let command = encoder.command();
     let gpu = command.gpu;
 
+    // Gathered below, which reads each attachment's image and makes views of
+    // it, so hold every one first: a sweep must not move one mid-gather.
+    for color in &descriptor.colors {
+        for texture in [color.texture, color.resolve_texture] {
+            command.retain(texture);
+            command.gpu.note_promoted_use(texture);
+        }
+    }
+    for attachment in [&descriptor.depth, &descriptor.stencil] {
+        for texture in [attachment.texture, attachment.resolve_texture] {
+            command.retain(texture);
+            command.gpu.note_promoted_use(texture);
+        }
+    }
+
     let attachments = match gather_attachments(gpu, descriptor) {
         Ok(attachments) => attachments,
         Err(reason) => {
@@ -1262,6 +1277,10 @@ pub(crate) fn begin_render_pass(
     };
     command.framebuffers.extend(target.framebuffer());
     for texture in textures {
+        // The reference comes before the image is read, so a squeeze cannot
+        // swap the texture out from under the pass being begun.
+        command.retain(texture);
+        command.gpu.note_promoted_use(texture);
         // SAFETY: only textures of this crate's are attached.
         let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
         encoder
@@ -1269,7 +1288,6 @@ pub(crate) fn begin_render_pass(
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
-        command.retain(texture);
     }
     for texture in owned_textures {
         objc::arc::release(texture);

@@ -337,6 +337,10 @@ impl Gpu {
             }
             *due = now + STAGING_TRIM_INTERVAL;
         }
+        // The same periodic tick returns promoted resources the guest has
+        // moved past, and frees pooled shapes it no longer asks for.
+        self.sweep_promoted();
+        self.trim_idle_pools();
         let mut idle = take_idle_staging(
             &mut self.staging_buffers.lock().expect("staging buffers"),
             now,

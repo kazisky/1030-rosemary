@@ -17,6 +17,7 @@ use std::sync::{
 };
 
 use ash::{Device, Entry, Instance, vk};
+use objc::object::Id;
 use static_init::dynamic;
 
 use crate::heap::{Allocation, BlockSizing, Heap, Usage};
@@ -221,6 +222,27 @@ pub struct Gpu {
     /// The blocks `MTLStorageModePrivate` buffers are cut out of: device
     /// memory, never mapped.
     private_buffers: OnceLock<Heap>,
+    /// The blocks private buffers spill into: system memory, one exactly sized
+    /// block per buffer, so the fallback budget accounts for what is held.
+    fallback_buffers: OnceLock<Heap>,
+    /// Resources promoted from a spill back into device memory, each with when
+    /// it was last used. A sweep returns the ones which have gone unused to
+    /// system memory, so device memory does not stay claimed by a level the
+    /// guest left long ago.
+    promoted: Mutex<HashMap<usize, PromotedResource>>,
+    /// The number of entries in `promoted`, so a bind can skip that lock.
+    promoted_count: AtomicUsize,
+    /// Held for a resource's whole move between host and device memory, so a
+    /// second move skips instead of interleaving with it.
+    mover: Mutex<()>,
+    /// Held by a bind while it claims an object, and by a move while it swaps
+    /// the object's handle, so a bind never captures a handle being replaced.
+    pin: Mutex<()>,
+    /// Images and buffers a texture view looks through, with how many views
+    /// there are. Their handle cannot be replaced while a view lives, so a
+    /// resource with one is never moved.
+    viewed_images: Mutex<HashMap<vk::Image, usize>>,
+    viewed_buffers: Mutex<HashMap<vk::Buffer, usize>>,
     /// The blocks ordinary textures are cut out of, one heap per memory
     /// type: textures disagree on which types admit them, and none is
     /// linear, so none needs `bufferImageGranularity` from a neighbour.
@@ -272,8 +294,9 @@ pub struct Gpu {
     /// Each with when it was handed back, so idle ones can be freed.
     staging_buffers: Mutex<Vec<(GpuBuffer, std::time::Instant)>>,
     /// Retired host-visible buffers, by the size class their Vulkan buffer
-    /// was made at, for the next request no larger than that class.
-    buffer_pool: Mutex<Vec<GpuBuffer>>,
+    /// was made at, for the next request no larger than that class. Each with
+    /// when it was handed back, so one no longer asked for can be freed.
+    buffer_pool: Mutex<Vec<(GpuBuffer, std::time::Instant)>>,
     /// Retired attachment images, by the descriptor they were made for. A
     /// guest which creates and destroys identical depth and multisample
     /// textures every frame would otherwise pay for a fresh allocation each
@@ -344,6 +367,32 @@ pub struct Gpu {
 struct CachedBudget {
     snapshot: Option<crate::vulkan::MemoryBudgetSnapshot>,
     refreshed: std::time::Instant,
+}
+
+/// What an object in [`Gpu::promoted`] is, which decides how it is returned to
+/// host memory.
+#[derive(Clone, Copy)]
+enum PromotedKind {
+    Buffer,
+    Texture,
+}
+
+/// The framebuffer attachment views a texture has made, one per mip level and
+/// array slice. A texture moving between device and system memory destroys
+/// them under the resource pin, since they see through the image it replaces.
+pub(crate) type AttachmentViews = Mutex<Vec<((u32, u32), vk::ImageView)>>;
+
+/// A resource moved back into device memory after a spill. The registry holds
+/// a reference to `object`, so its `dealloc` cannot free it while a sweep
+/// looks at it; the entry is dropped, releasing that reference, when the
+/// resource is demoted or the guest lets it go.
+pub(crate) struct PromotedResource {
+    /// The object, kept as an address because the registry lives on the device
+    /// and an `Id` would make it non-`Send`.
+    object: usize,
+    kind: PromotedKind,
+    /// When a bind last used it, from the device's monotonic clock.
+    last_used: u64,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -1180,6 +1229,13 @@ impl Gpu {
             fail_immediate_wait_after_submit: AtomicBool::new(false),
             buffers: OnceLock::new(),
             private_buffers: OnceLock::new(),
+            fallback_buffers: OnceLock::new(),
+            promoted: Mutex::new(HashMap::new()),
+            promoted_count: AtomicUsize::new(0),
+            mover: Mutex::new(()),
+            pin: Mutex::new(()),
+            viewed_images: Mutex::new(HashMap::new()),
+            viewed_buffers: Mutex::new(HashMap::new()),
             private_images: std::array::from_fn(|_| OnceLock::new()),
             zeros: OnceLock::new(),
             timestamp_pools: Mutex::new(Vec::new()),

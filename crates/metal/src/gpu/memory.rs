@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::object;
 
 /// Every Metal buffer can be bound or copied any way, so every one is made
 /// with every use.
@@ -49,6 +50,74 @@ const BUDGET_RESERVE_MAX: u64 = 128 << 20;
 /// How long a budget snapshot stays current. The number is advisory and moves
 /// as the driver reallocates, and querying it per resource is not free.
 const BUDGET_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a promoted resource, or a pooled buffer or attachment image, is
+/// kept after it was last used before its memory is given back. A promoted
+/// resource returns to system memory; a pooled one is freed. The pool is a
+/// cache, not a leak, and the device memory a promoted resource holds belongs
+/// to the level the guest left rather than the one it is on.
+const IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Only a resource this large is worth moving: the copy costs more than the
+/// device memory a small one would save, and the budget exists for the large
+/// allocations which cause the failed-allocation churn.
+const PROMOTE_MIN_ALLOCATION: u64 = BUDGET_MIN_ALLOCATION;
+
+/// `ROSEMARY_METAL_IDLE_SECS` overrides how long an unused promoted resource
+/// or pooled image is kept. Zero frees at the first sweep.
+fn idle_retention() -> std::time::Duration {
+    #[static_init::dynamic]
+    static SECONDS: Option<u64> = std::env::var("ROSEMARY_METAL_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+
+    match *SECONDS {
+        Some(seconds) => std::time::Duration::from_secs(seconds),
+        None => IDLE_RETENTION,
+    }
+}
+
+/// A monotonic millisecond clock shared by every promoted resource's timestamp.
+fn now_millis() -> u64 {
+    #[static_init::dynamic]
+    static START: std::time::Instant = std::time::Instant::now();
+
+    START.elapsed().as_millis() as u64
+}
+
+/// Every level and array layer of `image`, in one copy region per level and
+/// aspect: a combined depth-stencil image needs a region for each, since a
+/// copy names exactly one aspect.
+fn image_copy_regions(image: &GpuImage) -> Vec<vk::ImageCopy> {
+    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    let aspects: &[vk::ImageAspectFlags] = match image.aspect == both {
+        true => &[vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL],
+        false => std::slice::from_ref(&image.aspect),
+    };
+    aspects
+        .iter()
+        .flat_map(|aspect| {
+            (0..image.levels).map(move |level| {
+                let [width, height, depth] = image.level_extent(level);
+                let extent = vk::Extent3D {
+                    width,
+                    height,
+                    depth,
+                };
+                let subresource = vk::ImageSubresourceLayers {
+                    aspect_mask: *aspect,
+                    mip_level: image.base_level + level,
+                    base_array_layer: image.base_layer,
+                    layer_count: image.layers,
+                };
+                vk::ImageCopy::default()
+                    .src_subresource(subresource)
+                    .dst_subresource(subresource)
+                    .extent(extent)
+            })
+        })
+        .collect()
+}
 
 /// Whether `bytes` leaves less than the headroom a device-local heap should
 /// keep. A budget of zero is a driver which did not answer, not an empty heap.
@@ -337,6 +406,9 @@ pub(super) struct PooledImage {
     key: ImagePoolKey,
     image: GpuImage,
     bytes: u64,
+    /// When the image was handed back, so an unused shape can be freed rather
+    /// than held for the life of the process.
+    last_used: std::time::Instant,
 }
 
 /// Drop the oldest pooled images until one of `bytes` fits under both limits,
@@ -493,8 +565,10 @@ impl Gpu {
     pub(super) fn acquire_buffer(&self, length: u64, zeroed: bool) -> Option<GpuBuffer> {
         let class = buffer_pool_class(length)?;
         let mut pool = self.buffer_pool.lock().expect("buffer pool");
-        let index = pool.iter().position(|buffer| buffer.capacity == class)?;
-        let mut buffer = pool.swap_remove(index);
+        let index = pool
+            .iter()
+            .position(|(buffer, _)| buffer.capacity == class)?;
+        let mut buffer = pool.swap_remove(index).0;
         buffer.length = length;
         if zeroed && !buffer.contents.is_null() {
             // SAFETY: the mapping covers the whole class, and `length` is
@@ -524,7 +598,7 @@ impl Gpu {
         // A pooled buffer is stored at its class capacity; a later request
         // may be shorter and sets its own length.
         buffer.length = class;
-        pool.push(buffer);
+        pool.push((buffer, std::time::Instant::now()));
         Ok(())
     }
 
@@ -536,7 +610,7 @@ impl Gpu {
             std::mem::take(&mut *pool)
         };
         let mut bytes = 0;
-        for buffer in buffers {
+        for (buffer, _) in buffers {
             bytes += buffer.capacity;
             self.destroy_buffer_now(buffer);
         }
@@ -611,7 +685,12 @@ impl Gpu {
                 image_pool_limit(),
                 image_pool_bytes_limit(),
             );
-            pool.push(PooledImage { key, image, bytes });
+            pool.push(PooledImage {
+                key,
+                image,
+                bytes,
+                last_used: std::time::Instant::now(),
+            });
             evicted
         };
         for image in evicted {
@@ -647,6 +726,58 @@ impl Gpu {
         bytes
     }
 
+    /// Free pooled buffers and images nothing has asked for in
+    /// [`idle_retention`]. The pools are a cache of what the guest churns, not
+    /// a claim on memory for the session, so what it has moved past goes.
+    pub(super) fn trim_idle_pools(&self) {
+        let now = std::time::Instant::now();
+        let idle = idle_retention();
+        let expired = |last: std::time::Instant| now.saturating_duration_since(last) >= idle;
+        let buffers: Vec<GpuBuffer> = {
+            let mut pool = self.buffer_pool.lock().expect("buffer pool");
+            let mut kept = Vec::with_capacity(pool.len());
+            let mut gone = Vec::new();
+            for (buffer, last_used) in pool.drain(..) {
+                match expired(last_used) {
+                    true => gone.push(buffer),
+                    false => kept.push((buffer, last_used)),
+                }
+            }
+            *pool = kept;
+            gone
+        };
+        let images: Vec<PooledImage> = {
+            let mut pool = self.image_pool.lock().expect("image pool");
+            let mut kept = Vec::with_capacity(pool.len());
+            let mut gone = Vec::new();
+            for pooled in pool.drain(..) {
+                match expired(pooled.last_used) {
+                    true => gone.push(pooled),
+                    false => kept.push(pooled),
+                }
+            }
+            *pool = kept;
+            gone
+        };
+        let mut bytes = 0;
+        let (buffer_count, image_count) = (buffers.len(), images.len());
+        for buffer in buffers {
+            bytes += buffer.capacity;
+            self.destroy_buffer_now(buffer);
+        }
+        for pooled in images {
+            bytes += pooled.bytes;
+            self.destroy_image_now(pooled.image);
+        }
+        if bytes > 0 {
+            crate::stats::add(crate::stats::Counter::IdlePoolFreed, bytes);
+            trace(format!(
+                "freed {buffer_count} pooled buffers and {image_count} pooled images, {} KiB idle",
+                bytes >> 10
+            ));
+        }
+    }
+
     /// Release every block and pooled buffer no resource is using. Returns
     /// the bytes given back, which is zero when nothing was idle.
     pub(super) fn reclaim_device_memory(&self) -> u64 {
@@ -664,6 +795,11 @@ impl Gpu {
             bytes += heap.trim(&self.device);
         }
         bytes += self.reclaim_staging_buffers();
+        if bytes > 0 {
+            // The snapshot which sent this allocation into reclaim still says
+            // the heap is full; a retry must see what reclaiming freed.
+            *self.memory_budget.lock().expect("memory budget") = None;
+        }
         crate::stats::add(crate::stats::Counter::ReclaimedBytes, bytes);
         bytes
     }
@@ -687,10 +823,11 @@ impl Gpu {
     }
 
     /// Whether a `bytes` allocation in a device-local type should go straight
-    /// to a fallback heap. Only the low-memory profile asks the budget, and
-    /// only for large allocations: a small one is cheaper to try and reclaim.
+    /// to a fallback heap. Only an enabled spill asks the budget, and only for
+    /// large allocations: a small one is cheaper to try and reclaim. The
+    /// budget query is cached, so this is not per-allocation driver work.
     fn device_memory_under_pressure(&self, memory_type: u32, bytes: u64) -> bool {
-        if !low_memory() || bytes < BUDGET_MIN_ALLOCATION {
+        if !host_memory_fallback() || bytes < BUDGET_MIN_ALLOCATION {
             return false;
         }
         let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
@@ -827,7 +964,7 @@ impl Gpu {
         });
         let mut host_fallback = prespill;
         let mut heap = if private && prespill {
-            self.buffer_heap(requirements.memory_type_bits)?
+            self.fallback_buffer_heap(requirements.memory_type_bits, private_type)?
         } else if private {
             match self.private_buffer_heap(requirements.memory_type_bits) {
                 Ok(heap) => heap,
@@ -835,7 +972,7 @@ impl Gpu {
                     if host_memory_fallback() && self.host_fallback_admits(requirements.size) =>
                 {
                     host_fallback = true;
-                    self.buffer_heap(requirements.memory_type_bits)?
+                    self.fallback_buffer_heap(requirements.memory_type_bits, private_type)?
                 }
                 Err(reason) => {
                     if host_memory_fallback() {
@@ -862,7 +999,8 @@ impl Gpu {
         }
         if allocation.is_err() && private && !host_fallback && host_memory_fallback() {
             if self.host_fallback_admits(requirements.size) {
-                let host = self.buffer_heap(requirements.memory_type_bits)?;
+                let host =
+                    self.fallback_buffer_heap(requirements.memory_type_bits, private_type)?;
                 if let Ok(host_allocation) =
                     host.allocate(&self.device, requirements.size, requirements.alignment)
                 {
@@ -885,15 +1023,15 @@ impl Gpu {
         }
         .map_err(|error| format!("vkBindBufferMemory failed with {error:?}"))?;
         if host_fallback {
-            if !self.reserve_host_fallback(requirements.size) {
-                self.spill_refused(requirements.size);
+            if !self.reserve_host_fallback(allocation.size()) {
+                self.spill_refused(allocation.size());
                 return Err("system-memory fallback limit reached".into());
             }
             crate::stats::count(match prespill {
                 true => crate::stats::Counter::Prespill,
                 false => crate::stats::Counter::SpillAfterFailure,
             });
-            self.note_host_fallback(requirements.size);
+            self.note_host_fallback(allocation.size());
         }
         let (buffer, allocation) = (buffer.take(), allocation.take());
         // A guest which reads a fresh buffer before writing it must not see the
@@ -999,12 +1137,14 @@ impl Gpu {
     }
 
     pub(super) fn destroy_buffer_now(&self, buffer: GpuBuffer) {
+        self.forget_viewed_buffer(buffer.buffer);
         if buffer.host_fallback {
             self.release_host_fallback(buffer.allocation.size());
         }
         // SAFETY: the caller guarantees the buffer is idle.
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
         let heap = match (buffer.private, buffer.host_fallback) {
+            (true, true) => self.fallback_buffers.get(),
             (true, false) => self.private_buffers.get(),
             _ => self.buffers.get(),
         };
@@ -1135,6 +1275,565 @@ impl Gpu {
         }))
     }
 
+    /// The heap private buffers spill into: a system-memory type outside the
+    /// device-local heap which failed. One block per buffer means the fallback
+    /// limit accounts for exactly the bytes held, and a free gives the block
+    /// back rather than leaving a spare one behind.
+    fn fallback_buffer_heap(&self, bits: u32, device_local: Option<u32>) -> Result<&Heap, String> {
+        if let Some(heap) = self.fallback_buffers.get() {
+            return Ok(heap);
+        }
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let index = match device_local {
+            Some(device_local) => self.fallback_memory_type(bits, device_local),
+            None => self
+                .memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|| self.memory_type(bits, host)),
+        }
+        .ok_or("no system-memory Vulkan memory type admits a private buffer")?;
+        Ok(self
+            .fallback_buffers
+            .get_or_init(|| Heap::new(index, false, self.heap_capacity(index), BlockSizing::Exact)))
+    }
+
+    /// Hold off a resource move while a bind claims the object it is about to
+    /// read a handle from.
+    pub(crate) fn pin_resources(&self) -> MutexGuard<'_, ()> {
+        self.pin.lock().expect("resource pin")
+    }
+
+    /// Whether `bytes` could be taken back into a device-local heap now. The
+    /// budget is advisory; a recreate which fails just leaves the resource
+    /// where it is.
+    fn device_memory_can_take(&self, bytes: u64) -> bool {
+        if !host_memory_fallback() || bytes < PROMOTE_MIN_ALLOCATION {
+            return false;
+        }
+        let Some(budget) = self.memory_budget() else {
+            return false;
+        };
+        (0..self.memory.memory_heap_count as usize).any(|index| {
+            self.memory.memory_heaps[index]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                && !budget_is_short(budget.heap_budget[index], budget.heap_usage[index], bytes)
+        })
+    }
+
+    /// Mark `object` as used so a sweep does not return it to system memory
+    /// while the guest still wants it. A texture view or buffer view keeps a
+    /// reference which makes its owner unmovable on its own.
+    pub(crate) fn note_promoted_use(&self, object: Id) {
+        if self.promoted_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(entry) = self
+            .promoted
+            .lock()
+            .expect("promoted resources")
+            .get_mut(&(object as usize))
+        {
+            entry.last_used = now_millis();
+        }
+    }
+
+    fn register_promoted(&self, object: Id, kind: PromotedKind) {
+        let mut promoted = self.promoted.lock().expect("promoted resources");
+        if promoted.contains_key(&(object as usize)) {
+            return;
+        }
+        promoted.insert(
+            object as usize,
+            PromotedResource {
+                object: objc::arc::retain(object) as usize,
+                kind,
+                last_used: now_millis(),
+            },
+        );
+        self.promoted_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_viewed_image(&self, image: vk::Image) {
+        if image != vk::Image::null() {
+            *self
+                .viewed_images
+                .lock()
+                .expect("viewed images")
+                .entry(image)
+                .or_default() += 1;
+        }
+    }
+
+    pub(super) fn forget_viewed_image(&self, image: vk::Image) {
+        if image == vk::Image::null() {
+            return;
+        }
+        let mut viewed = self.viewed_images.lock().expect("viewed images");
+        if let Some(count) = viewed.get_mut(&image) {
+            *count -= 1;
+            if *count == 0 {
+                viewed.remove(&image);
+            }
+        }
+    }
+
+    pub(crate) fn note_viewed_buffer(&self, buffer: vk::Buffer) {
+        if buffer != vk::Buffer::null() {
+            *self
+                .viewed_buffers
+                .lock()
+                .expect("viewed buffers")
+                .entry(buffer)
+                .or_default() += 1;
+        }
+    }
+
+    pub(crate) fn forget_viewed_buffer(&self, buffer: vk::Buffer) {
+        if buffer == vk::Buffer::null() {
+            return;
+        }
+        let mut viewed = self.viewed_buffers.lock().expect("viewed buffers");
+        if let Some(count) = viewed.get_mut(&buffer) {
+            *count -= 1;
+            if *count == 0 {
+                viewed.remove(&buffer);
+            }
+        }
+    }
+
+    fn image_has_view(&self, image: vk::Image) -> bool {
+        self.viewed_images
+            .lock()
+            .expect("viewed images")
+            .contains_key(&image)
+    }
+
+    fn buffer_has_view(&self, buffer: vk::Buffer) -> bool {
+        self.viewed_buffers
+            .lock()
+            .expect("viewed buffers")
+            .contains_key(&buffer)
+    }
+
+    /// Destroy a texture's cached attachment views, which name the image about
+    /// to be replaced. The caller holds the resource pin and has checked that
+    /// no command buffer still refers to the texture.
+    fn destroy_attachment_views(&self, views: &AttachmentViews) {
+        let views = std::mem::take(&mut *views.lock().expect("texture attachment views"));
+        for (_, view) in views {
+            // SAFETY: the pin is held and nothing retained the texture, so no
+            // recorded work names this view.
+            unsafe { self.device.destroy_image_view(view, None) };
+        }
+    }
+
+    /// A private buffer bound into system memory, for a resource returning to
+    /// a spill. Its bytes are copied into it by a deferred batch.
+    fn create_fallback_buffer(&self, length: u64) -> Result<GpuBuffer, String> {
+        let capacity = length.max(4);
+        let info = vk::BufferCreateInfo::default()
+            .size(capacity)
+            .usage(BUFFER_USAGE)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a well-formed create info on this live device.
+        let buffer = unsafe { self.device.create_buffer(&info, None) }
+            .map_err(|error| format!("vkCreateBuffer failed with {error:?}"))?;
+        let buffer = Guard::new(buffer, |buffer| {
+            // SAFETY: a buffer of this device's which was never bound.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+        });
+        // SAFETY: the buffer was just created by this device.
+        let requirements = unsafe { self.device.get_buffer_memory_requirements(*buffer) };
+        let heap = self.fallback_buffer_heap(
+            requirements.memory_type_bits,
+            self.private_memory_type(requirements.memory_type_bits),
+        )?;
+        let allocation = heap.allocate(&self.device, requirements.size, requirements.alignment)?;
+        // Reserve what the block actually holds, which is what freeing it
+        // gives back, so the fallback budget stays exact.
+        let reserved = allocation.size();
+        if !self.reserve_host_fallback(reserved) {
+            heap.free(&self.device, allocation);
+            self.spill_refused(reserved);
+            return Err("system-memory fallback limit reached".into());
+        }
+        // SAFETY: a fresh, unbound buffer and a range nothing else holds.
+        if let Err(error) = unsafe {
+            self.device
+                .bind_buffer_memory(*buffer, allocation.memory, allocation.offset())
+        } {
+            heap.free(&self.device, allocation);
+            self.release_host_fallback(reserved);
+            return Err(format!("vkBindBufferMemory failed with {error:?}"));
+        }
+        self.note_host_fallback(reserved);
+        Ok(GpuBuffer {
+            buffer: buffer.take(),
+            allocation,
+            // A private buffer reads as `nil` from `-contents` wherever it is
+            // bound, as on a Mac.
+            contents: std::ptr::null_mut(),
+            length,
+            capacity,
+            private: true,
+            host_fallback: true,
+            placement: None,
+        })
+    }
+
+    /// Move a spilled private buffer back into device memory, unless a command
+    /// buffer still holds it or the budget has no room. Its bytes are copied by
+    /// the deferred batch, which the next submission runs before the work that
+    /// will use the promoted handle.
+    pub(crate) fn promote_buffer(&self, object: Id, buffer: &mut GpuBuffer) -> bool {
+        if !buffer.host_fallback
+            || buffer.placement.is_some()
+            || buffer.length < PROMOTE_MIN_ALLOCATION
+            || self.buffer_has_view(buffer.buffer)
+        {
+            return false;
+        }
+        let Ok(_mover) = self.mover.try_lock() else {
+            return false;
+        };
+        if !buffer.host_fallback || !self.device_memory_can_take(buffer.length) {
+            return false;
+        }
+        // A command buffer or a view retains every object it references. One
+        // reference is the guest's alone, so nothing recorded names the handle
+        // about to be replaced.
+        if objc::arc::retain_count(object) != 1 {
+            return false;
+        }
+        let replacement = match self.create_private_buffer(buffer.length, Fill::Overwritten) {
+            Ok(replacement) if !replacement.host_fallback => replacement,
+            Ok(spilled) => {
+                self.destroy_buffer(spilled);
+                return false;
+            }
+            Err(_) => return false,
+        };
+        // Record the copy before the swap, so a submission which begins in
+        // between cannot run with the replacement still unfilled.
+        let copied = self.defer(|gpu, batch| {
+            batch.touch_buffer(gpu, buffer.buffer, None);
+            batch.touch_buffer(gpu, replacement.buffer, None);
+            let region = vk::BufferCopy::default().size(buffer.length);
+            // SAFETY: the batch is recording, both buffers outlive it, and the
+            // copy is inside both of their lengths.
+            unsafe {
+                gpu.device.cmd_copy_buffer(
+                    batch.command_buffer(),
+                    buffer.buffer,
+                    replacement.buffer,
+                    &[region],
+                )
+            };
+            Ok(())
+        });
+        if copied.is_err() {
+            self.destroy_buffer(replacement);
+            return false;
+        }
+        {
+            // A bind which claims the object holds `pin` too, so it either
+            // retained before this check or reads the new handle after the
+            // swap, never the old one.
+            let _pin = self.pin.lock().expect("resource pin");
+            // A view made since the check above sees through the handle about
+            // to go, so it cannot move either.
+            if objc::arc::retain_count(object) != 1 || self.buffer_has_view(buffer.buffer) {
+                drop(_pin);
+                self.destroy_buffer(replacement);
+                return false;
+            }
+            let old = std::mem::replace(buffer, replacement);
+            drop(_pin);
+            self.destroy_buffer(old);
+        }
+        self.register_promoted(object, PromotedKind::Buffer);
+        crate::stats::count(crate::stats::Counter::Promoted);
+        trace(format!(
+            "promoted buffer of {} KiB back into device memory",
+            buffer.length >> 10
+        ));
+        true
+    }
+
+    /// Return a promoted buffer to system memory, so its device memory goes
+    /// back to the budget. The guest may bind it again at any time, which
+    /// promotes it again if there is room.
+    fn demote_buffer(&self, entry: &PromotedResource, buffer: &mut GpuBuffer) -> bool {
+        if buffer.host_fallback || buffer.placement.is_some() || buffer.length == 0 {
+            return false;
+        }
+        let replacement = match self.create_fallback_buffer(buffer.length) {
+            Ok(replacement) => replacement,
+            Err(_) => return false,
+        };
+        let copied = self.defer(|gpu, batch| {
+            batch.touch_buffer(gpu, buffer.buffer, None);
+            batch.touch_buffer(gpu, replacement.buffer, None);
+            let region = vk::BufferCopy::default().size(buffer.length);
+            // SAFETY: the batch is recording, both buffers outlive it, and the
+            // copy is inside both of their lengths.
+            unsafe {
+                gpu.device.cmd_copy_buffer(
+                    batch.command_buffer(),
+                    buffer.buffer,
+                    replacement.buffer,
+                    &[region],
+                )
+            };
+            Ok(())
+        });
+        if copied.is_err() {
+            self.destroy_buffer(replacement);
+            return false;
+        }
+        {
+            let _pin = self.pin.lock().expect("resource pin");
+            // The guest still holds it, and a command buffer which bound it
+            // would make this three. A view would too.
+            if objc::arc::retain_count(entry.object as Id) != 2
+                || self.buffer_has_view(buffer.buffer)
+            {
+                drop(_pin);
+                self.destroy_buffer(replacement);
+                return false;
+            }
+            let old = std::mem::replace(buffer, replacement);
+            drop(_pin);
+            self.destroy_buffer(old);
+        }
+        trace(format!(
+            "returned buffer of {} KiB to system memory",
+            buffer.length >> 10
+        ));
+        true
+    }
+
+    /// Move a spilled image back into device memory under the same conditions
+    /// as [`Self::promote_buffer`]. `description` is the one the image was
+    /// made from, which the replacement is made from too.
+    pub(crate) fn promote_image(
+        &self,
+        object: Id,
+        image: &mut GpuImage,
+        description: &ImageDescription,
+        views: &AttachmentViews,
+    ) -> bool {
+        if image.host_fallback_bytes < PROMOTE_MIN_ALLOCATION
+            || image.placement.is_some()
+            || image.samples != vk::SampleCountFlags::TYPE_1
+        {
+            return false;
+        }
+        let Ok(_mover) = self.mover.try_lock() else {
+            return false;
+        };
+        if image.host_fallback_bytes == 0
+            || !self.device_memory_can_take(image.host_fallback_bytes)
+            || self.image_has_view(image.image)
+            || objc::arc::retain_count(object) != 1
+        {
+            return false;
+        }
+        let bytes = image.host_fallback_bytes;
+        let replacement = match self.create_image(description) {
+            Ok(replacement)
+                if replacement.host_fallback_bytes == 0 && replacement.placement.is_none() =>
+            {
+                replacement
+            }
+            Ok(spilled) => {
+                self.destroy_image(spilled);
+                return false;
+            }
+            Err(_) => return false,
+        };
+        let copies = image_copy_regions(image);
+        let copied = self.defer(|gpu, batch| {
+            batch.touch_image(gpu, image.image);
+            batch.touch_image(gpu, replacement.image);
+            // SAFETY: the batch is recording, both images outlive it, and every
+            // region is inside both images at the same level and layer.
+            unsafe {
+                gpu.device.cmd_copy_image(
+                    batch.command_buffer(),
+                    image.image,
+                    vk::ImageLayout::GENERAL,
+                    replacement.image,
+                    vk::ImageLayout::GENERAL,
+                    &copies,
+                )
+            };
+            Ok(())
+        });
+        if copied.is_err() {
+            self.destroy_image(replacement);
+            return false;
+        }
+        {
+            let _pin = self.pin.lock().expect("resource pin");
+            // No command buffer or view may still name the image, and no view
+            // may see through it, now that the pin is held.
+            if objc::arc::retain_count(object) != 1 || self.image_has_view(image.image) {
+                drop(_pin);
+                self.destroy_image(replacement);
+                return false;
+            }
+            // The views see through the image about to go; nothing recorded
+            // names one, or the retain count would have been higher.
+            self.destroy_attachment_views(views);
+            let old = std::mem::replace(image, replacement);
+            drop(_pin);
+            self.destroy_image(old);
+        }
+        self.register_promoted(object, PromotedKind::Texture);
+        crate::stats::count(crate::stats::Counter::Promoted);
+        trace(format!(
+            "promoted texture of {} KiB back into device memory",
+            bytes >> 10
+        ));
+        true
+    }
+
+    /// Return a promoted image to system memory under the same conditions as
+    /// [`Self::demote_buffer`]. `description` is the one it was made from.
+    pub(crate) fn demote_image(
+        &self,
+        entry: &PromotedResource,
+        image: &mut GpuImage,
+        description: &ImageDescription,
+        views: &AttachmentViews,
+    ) -> bool {
+        if image.host_fallback_bytes > 0
+            || image.placement.is_some()
+            || image.image == vk::Image::null()
+            || image.samples != vk::SampleCountFlags::TYPE_1
+        {
+            return false;
+        }
+        let replacement = match self.create_fallback_image(description) {
+            Ok(replacement) => replacement,
+            Err(_) => return false,
+        };
+        let copies = image_copy_regions(image);
+        let copied = self.defer(|gpu, batch| {
+            batch.touch_image(gpu, image.image);
+            batch.touch_image(gpu, replacement.image);
+            // SAFETY: the batch is recording, both images outlive it, and every
+            // region is inside both images at the same level and layer.
+            unsafe {
+                gpu.device.cmd_copy_image(
+                    batch.command_buffer(),
+                    image.image,
+                    vk::ImageLayout::GENERAL,
+                    replacement.image,
+                    vk::ImageLayout::GENERAL,
+                    &copies,
+                )
+            };
+            Ok(())
+        });
+        if copied.is_err() {
+            self.destroy_image(replacement);
+            return false;
+        }
+        {
+            let _pin = self.pin.lock().expect("resource pin");
+            // The guest still holds it, and a command buffer which bound it
+            // would make this three. A view would too, and see through the
+            // image about to go.
+            if objc::arc::retain_count(entry.object as Id) != 2 || self.image_has_view(image.image)
+            {
+                drop(_pin);
+                self.destroy_image(replacement);
+                return false;
+            }
+            self.destroy_attachment_views(views);
+            let old = std::mem::replace(image, replacement);
+            drop(_pin);
+            self.destroy_image(old);
+        }
+        trace(format!(
+            "returned texture of {} KiB to system memory",
+            image.host_fallback_bytes >> 10
+        ));
+        true
+    }
+
+    /// Return promoted resources which the guest has not used for
+    /// [`IDLE_RETENTION`] to system memory, and free the ones it has let go.
+    /// Runs from the same periodic trim as the staging pool, since any one
+    /// guest submission is soon enough.
+    pub(super) fn sweep_promoted(&self) {
+        if self.promoted_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Ok(_mover) = self.mover.try_lock() else {
+            return;
+        };
+        let idle = idle_retention().as_millis() as u64;
+        let now = now_millis();
+        let entries: Vec<PromotedResource> = {
+            let mut promoted = self.promoted.lock().expect("promoted resources");
+            self.promoted_count.store(0, Ordering::Relaxed);
+            promoted.drain().map(|(_, entry)| entry).collect()
+        };
+        let mut keep = Vec::new();
+        for mut entry in entries {
+            match objc::arc::retain_count(entry.object as Id) {
+                // The registry held the last reference: the guest is done with
+                // it, and releasing that reference runs its deallocation.
+                0 | 1 => objc::arc::release(entry.object as Id),
+                // A command buffer or a view still holds it, so it is not
+                // idle however long ago it was last bound.
+                count if count != 2 => keep.push(entry),
+                _ if now.saturating_sub(entry.last_used) < idle => keep.push(entry),
+                _ => {
+                    let demoted = match entry.kind {
+                        PromotedKind::Buffer => {
+                            // SAFETY: the registry holds a reference, and a
+                            // bind cannot hold one (it would make three).
+                            let body = unsafe {
+                                object::body::<crate::resource::Buffer>(entry.object as Id)
+                            };
+                            !self.buffer_has_view(body.inner.buffer)
+                                && self.demote_buffer(&entry, &mut body.inner)
+                        }
+                        PromotedKind::Texture => {
+                            // SAFETY: as above; a texture view would make the
+                            // count three, so none sees through this image.
+                            let body = unsafe {
+                                object::body::<crate::resource::Texture>(entry.object as Id)
+                            };
+                            body.demote(&entry)
+                        }
+                    };
+                    if demoted {
+                        objc::arc::release(entry.object as Id);
+                        crate::stats::count(crate::stats::Counter::Demoted);
+                    } else {
+                        // A demotion which could not proceed waits another
+                        // idle period rather than retrying on every tick.
+                        entry.last_used = now;
+                        keep.push(entry);
+                    }
+                }
+            }
+        }
+        if keep.is_empty() {
+            return;
+        }
+        let mut promoted = self.promoted.lock().expect("promoted resources");
+        for entry in keep {
+            promoted.insert(entry.object, entry);
+            self.promoted_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// What `image` needs, and whether the driver prefers or requires it to
     /// have memory of its own.
     fn image_memory_requirements(&self, image: vk::Image) -> (vk::MemoryRequirements, bool) {
@@ -1235,6 +1934,41 @@ impl Gpu {
         }
     }
 
+    /// Bind an image into system memory, for a texture returning to a spill.
+    /// The fallback limit holds the same reservation a failed allocation's
+    /// spill would, so a demotion cannot push the guest past it.
+    fn bind_fallback_image(
+        &self,
+        image: vk::Image,
+        requirements: &vk::MemoryRequirements,
+        dedicated: bool,
+    ) -> Result<ImageMemory, String> {
+        let local = self
+            .private_memory_type(requirements.memory_type_bits)
+            .ok_or("no Vulkan memory type admits the texture")?;
+        let fallback = self
+            .fallback_memory_type(requirements.memory_type_bits, local)
+            .ok_or("no system-memory Vulkan memory type admits the texture")?;
+        if !self.reserve_host_fallback(requirements.size) {
+            self.spill_refused(requirements.size);
+            return Err("system-memory fallback limit reached".into());
+        }
+        match self.bind_image_to(image, requirements, dedicated, fallback, None) {
+            Ok((memory, heap)) => {
+                self.note_host_fallback(requirements.size);
+                Ok(ImageMemory {
+                    memory,
+                    heap,
+                    fallback_bytes: requirements.size,
+                })
+            }
+            Err(reason) => {
+                self.release_host_fallback(requirements.size);
+                Err(reason)
+            }
+        }
+    }
+
     fn bind_image_to(
         &self,
         image: vk::Image,
@@ -1245,13 +1979,20 @@ impl Gpu {
     ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
         let heap = &self.private_images[memory_type as usize];
         let heap = heap.get_or_init(|| {
-            Heap::new(
-                memory_type,
-                false,
-                self.heap_capacity(memory_type),
-                BlockSizing::Images,
-            )
-            .with_priority(self.priority(PRIORITY_IMAGE))
+            // A system-memory type holds a spilled image, whose size the host
+            // fallback budget accounts for. An exact block makes that figure
+            // the memory held, and gives it back as soon as the image goes;
+            // device-local images share class blocks as before.
+            let local = self.memory.memory_heaps
+                [self.memory.memory_types[memory_type as usize].heap_index as usize]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            let sizing = match local {
+                true => BlockSizing::Images,
+                false => BlockSizing::Exact,
+            };
+            Heap::new(memory_type, false, self.heap_capacity(memory_type), sizing)
+                .with_priority(self.priority(PRIORITY_IMAGE))
         });
         // A heap which cannot allocate another block may still leave room
         // for an allocation of exactly this image's size.
@@ -1486,13 +2227,29 @@ impl Gpu {
         description: &ImageDescription,
         placed: Option<(Arc<Placement>, u64)>,
     ) -> Result<GpuImage, String> {
+        self.create_image_with(description, placed, false)
+    }
+
+    /// An image bound into system memory, for a texture returning to a spill.
+    /// Its contents are copied into it by a deferred batch.
+    fn create_fallback_image(&self, description: &ImageDescription) -> Result<GpuImage, String> {
+        self.with_reclaim(|| self.create_image_with(description, None, true))
+    }
+
+    fn create_image_with(
+        &self,
+        description: &ImageDescription,
+        placed: Option<(Arc<Placement>, u64)>,
+        fallback: bool,
+    ) -> Result<GpuImage, String> {
         let samples = sample_count(description.samples).ok_or_else(|| {
             format!(
                 "texture has invalid Metal sample count {}",
                 description.samples
             )
         })?;
-        if placed.is_none()
+        if !fallback
+            && placed.is_none()
             && let Some(image) = self.take_pooled_image(description)
         {
             let range = vk::ImageSubresourceRange {
@@ -1526,7 +2283,10 @@ impl Gpu {
         });
         let (requirements, dedicated) = self.image_memory_requirements(*image);
         let bind_unplaced = || {
-            let memory = self.bind_private_image(*image, &requirements, dedicated, usage)?;
+            let memory = match fallback {
+                true => self.bind_fallback_image(*image, &requirements, dedicated)?,
+                false => self.bind_private_image(*image, &requirements, dedicated, usage)?,
+            };
             let memory = Guard::new(memory, |binding: ImageMemory| {
                 if let Some(memory) = binding.memory {
                     // SAFETY: memory of this device's, bound to nothing
@@ -1575,11 +2335,13 @@ impl Gpu {
         let aspect = aspect_of(description.format);
         let levels = description.levels.max(1);
         let layers = description.layers.max(1);
-        // Metal's new textures read as zeros; a reused heap range does not.
-        let reused = memory
-            .as_ref()
-            .and_then(|memory| memory.heap)
-            .is_some_and(|(_, allocation)| !allocation.pristine);
+        // Metal's new textures read as zeros; a reused heap range does not. A
+        // fallback image is about to receive a full copy, so it needs neither.
+        let reused = !fallback
+            && memory
+                .as_ref()
+                .and_then(|memory| memory.heap)
+                .is_some_and(|(_, allocation)| !allocation.pristine);
         let zeros = match reused && block_extent(description.format) != (1, 1) {
             true => Some(self.zero_source()?),
             false => None,
@@ -1713,6 +2475,8 @@ impl Gpu {
         // because the view texture retains the texture that owns it.
         let view = unsafe { self.device.create_image_view(&info, None) }
             .map_err(|error| format!("vkCreateImageView failed with {error:?}"))?;
+        // Its handle cannot be replaced while this view sees through it.
+        self.note_viewed_image(source.image);
         Ok(GpuImage {
             image: source.image,
             memory: None,
@@ -1736,6 +2500,7 @@ impl Gpu {
 
     /// Destroy only the view of a texture view; the image is its parent's.
     pub fn destroy_view(&self, image: GpuImage) {
+        self.forget_viewed_image(image.image);
         let image = GpuImage {
             image: vk::Image::null(),
             memory: None,
@@ -1790,6 +2555,7 @@ impl Gpu {
     }
 
     pub(super) fn destroy_image_now(&self, image: GpuImage) {
+        self.forget_viewed_image(image.image);
         if image.host_fallback_bytes > 0 {
             self.release_host_fallback(image.host_fallback_bytes);
         }
@@ -2264,6 +3030,30 @@ fn single_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_depth_stencil_copy_names_one_aspect_per_region() {
+        let image = GpuImage {
+            width: 8,
+            height: 8,
+            levels: 2,
+            layers: 3,
+            aspect: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            ..GpuImage::none()
+        };
+        let regions = image_copy_regions(&image);
+        assert_eq!(regions.len(), 4);
+        assert_eq!(
+            regions[0].src_subresource.aspect_mask,
+            vk::ImageAspectFlags::DEPTH
+        );
+        assert_eq!(
+            regions[2].src_subresource.aspect_mask,
+            vk::ImageAspectFlags::STENCIL
+        );
+        assert_eq!(regions[1].extent.width, 4);
+        assert_eq!(regions[0].src_subresource.layer_count, 3);
+    }
+
     fn memory_properties() -> vk::PhysicalDeviceMemoryProperties {
         let mut memory = vk::PhysicalDeviceMemoryProperties {
             memory_heap_count: 3,
@@ -2504,6 +3294,7 @@ mod tests {
             key: ImagePoolKey::of(&description),
             image: GpuImage::none(),
             bytes,
+            last_used: std::time::Instant::now(),
         }
     }
 

@@ -36,6 +36,10 @@ pub enum BlockSizing {
     Shared,
     /// Textures from blocks of the request's size class.
     Images,
+    /// One block per allocation, of exactly its size, freed with it. A spilled
+    /// resource is accounted byte for byte against the host fallback budget,
+    /// and no spare block outlives it.
+    Exact,
 }
 
 /// `ROSEMARY_METAL_HEAP_BLOCK_MB` sets the buffer heap block size in MiB, and
@@ -220,6 +224,7 @@ impl Heap {
             BlockSizing::Images => {
                 image_block_class(size, image_block_ceiling(crate::gpu::low_memory()))
             }
+            BlockSizing::Exact => None,
         };
         let dedicate = dedicate_everything();
         if !dedicate && let Some(allocation) = state.carve(size, alignment, sizing.is_some()) {
