@@ -772,6 +772,25 @@ impl Gpu {
             bytes += pooled.bytes;
             self.destroy_image_now(pooled.image);
         }
+        // A spare block is memory a scene stopped using, as a pooled buffer
+        // is: give it back on the same clock.
+        let mut spare_bytes = 0;
+        for heap in [self.buffers.get(), self.private_buffers.get()]
+            .into_iter()
+            .flatten()
+        {
+            spare_bytes += heap.trim_idle_spares(&self.device, idle);
+        }
+        for heap in self.private_images.iter().filter_map(OnceLock::get) {
+            spare_bytes += heap.trim_idle_spares(&self.device, idle);
+        }
+        if spare_bytes > 0 {
+            crate::stats::add(crate::stats::Counter::IdlePoolFreed, spare_bytes);
+            trace(format!(
+                "freed {} KiB of spare heap blocks",
+                spare_bytes >> 10
+            ));
+        }
         if bytes > 0 {
             crate::stats::add(crate::stats::Counter::IdlePoolFreed, bytes);
             trace(format!(

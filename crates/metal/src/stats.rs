@@ -70,6 +70,7 @@ counters!(
     BufferPeakBytes = "buffer_peak_bytes",
     BufferZeroMicros = "buffer_zero_micros",
     BufferBlockMicros = "buffer_block_micros",
+    HeapSpareBytes = "heap_spare_bytes",
     HostFallbackBytes = "host_fallback_bytes",
     Prespill = "prespill",
     SpillAfterFailure = "spill_after_failure",

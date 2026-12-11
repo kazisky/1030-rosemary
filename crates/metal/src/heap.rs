@@ -28,6 +28,19 @@ const IMAGE_BLOCK_CLASSES: [u64; 4] = [1 << 20, 4 << 20, 16 << 20, 64 << 20];
 /// counted as fragmentation, provided their size is available in total.
 const FRAGMENTATION_REQUEST: u64 = 1 << 20;
 
+/// Device memory kept in wholly-free dedicated blocks, for the next request of
+/// the same size. A texture stream which drops and remakes same-sized assets
+/// then reuses a block instead of calling `vkAllocateMemory` each time.
+const SPARE_BYTES: u64 = 64 << 20;
+const SPARE_BYTES_LOW: u64 = 32 << 20;
+
+fn spare_budget() -> u64 {
+    match crate::gpu::low_memory() {
+        true => SPARE_BYTES_LOW,
+        false => SPARE_BYTES,
+    }
+}
+
 /// Whether a heap carves mixed small allocations from one default block, or
 /// rounds each large request up to a block size class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,11 +172,26 @@ struct Block {
 // SAFETY: as for `Allocation`.
 unsafe impl Send for Block {}
 
+/// A wholly-free block kept for the next request of exactly its size, with
+/// when it was freed so an idle cache can give it back.
+struct Spare {
+    memory: vk::DeviceMemory,
+    contents: *mut u8,
+    size: u64,
+    freed: std::time::Instant,
+}
+
+// SAFETY: as for `Block`.
+unsafe impl Send for Spare {}
+
 #[derive(Default)]
 struct State {
     blocks: Vec<Block>,
     /// Blocks a large allocation owns outright, by the index it was given.
     dedicated: Vec<usize>,
+    /// Dedicated blocks which were given back and may be handed to the next
+    /// allocation of the same size.
+    spares: Vec<Spare>,
     generations: u64,
     /// Requests the sizing meant to carve from a shared block which did not
     /// fit a free range although the heap had the bytes, which is the
@@ -254,9 +282,30 @@ impl Heap {
                 None => (size, true),
             },
         };
-        let block = crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
-            self.block(device, capacity)
-        })?;
+        let (block, reused) = match state.take_spare(capacity) {
+            Some(spare) => {
+                crate::stats::add(crate::stats::Counter::HeapSpareBytes, spare.size);
+                (
+                    Block {
+                        memory: spare.memory,
+                        contents: spare.contents,
+                        size: spare.size,
+                        free: vec![(0, spare.size)],
+                        // The whole block held an earlier resource, so a range
+                        // cut from it is not memory the driver just zeroed.
+                        reached: spare.size,
+                        generation: 0,
+                    },
+                    true,
+                )
+            }
+            None => (
+                crate::stats::timed(crate::stats::Counter::BufferBlockMicros, || {
+                    self.block(device, capacity)
+                })?,
+                false,
+            ),
+        };
         let index = state.place(block);
         if own_block {
             // Its own block, freed when it is: nothing else is cut from it.
@@ -271,7 +320,7 @@ impl Heap {
                 generation: block.generation,
                 offset: 0,
                 size: capacity,
-                pristine: true,
+                pristine: !reused,
             });
         }
         state
@@ -291,19 +340,42 @@ impl Heap {
         }
         if let Some(at) = state.dedicated.iter().position(|owned| *owned == index) {
             state.dedicated.swap_remove(at);
-            let block = &mut state.blocks[index];
-            let (memory, size) = (block.memory, block.size);
-            // The block stays in place so that no later index shifts; it is
-            // marked spent by having neither memory nor room.
-            block.memory = vk::DeviceMemory::null();
-            block.contents = std::ptr::null_mut();
-            block.size = 0;
-            block.free.clear();
+            let (memory, contents, size) = {
+                let block = &mut state.blocks[index];
+                let values = (block.memory, block.contents, block.size);
+                // The block stays in place so that no later index shifts; it
+                // is marked spent by having neither memory nor room.
+                block.memory = vk::DeviceMemory::null();
+                block.contents = std::ptr::null_mut();
+                block.size = 0;
+                block.free.clear();
+                values
+            };
+            let mut release = Vec::new();
+            match self.sizing {
+                // A fallback heap accounts every byte against the host
+                // budget, so its blocks always go back.
+                BlockSizing::Exact => release.push(memory),
+                _ => {
+                    let evicted = state.keep_spare(
+                        Spare {
+                            memory,
+                            contents,
+                            size,
+                            freed: std::time::Instant::now(),
+                        },
+                        spare_budget(),
+                    );
+                    release.extend(evicted.into_iter().map(|spare| spare.memory));
+                }
+            }
             drop(state);
-            let _ = size;
-            // SAFETY: nothing else was cut from this block, and the caller
-            // guarantees the buffer bound into it is destroyed and idle.
-            unsafe { self.release_memory(device, memory) };
+            for memory in release {
+                // SAFETY: nothing else was cut from this block, and the
+                // caller guarantees the resource bound into it is destroyed
+                // and idle.
+                unsafe { self.release_memory(device, memory) };
+            }
             return;
         }
         state.blocks[index].release(allocation.offset, allocation.size);
@@ -331,7 +403,8 @@ impl Heap {
     pub fn trim(&self, device: &Device) -> u64 {
         let mut state = self.state.lock().expect("buffer heap");
         let empty = state.empty_blocks();
-        let mut memories = Vec::with_capacity(empty.len());
+        let spares = std::mem::take(&mut state.spares);
+        let mut memories = Vec::with_capacity(empty.len() + spares.len());
         let mut bytes = 0;
         for index in empty {
             let block = &mut state.blocks[index];
@@ -344,11 +417,32 @@ impl Heap {
             block.size = 0;
             block.free.clear();
         }
+        for spare in spares {
+            bytes += spare.size;
+            memories.push(spare.memory);
+        }
         drop(state);
         // SAFETY: every block taken was wholly free, so no live resource is
         // bound into it; the same invariant `free` relies on.
         for memory in memories {
             unsafe { self.release_memory(device, memory) };
+        }
+        bytes
+    }
+
+    /// Release spare blocks nothing has asked for since `idle`, so a cache
+    /// which a scene no longer uses does not hold device memory for the rest
+    /// of the run.
+    pub fn trim_idle_spares(&self, device: &Device, idle: std::time::Duration) -> u64 {
+        let spares = {
+            let mut state = self.state.lock().expect("buffer heap");
+            state.take_idle_spares(std::time::Instant::now(), idle)
+        };
+        let mut bytes = 0;
+        for spare in spares {
+            bytes += spare.size;
+            // SAFETY: a spare is wholly free; nothing is bound into it.
+            unsafe { self.release_memory(device, spare.memory) };
         }
         bytes
     }
@@ -369,6 +463,12 @@ impl Heap {
                 usage.free += size;
                 usage.largest_free = usage.largest_free.max(*size);
             }
+        }
+        for spare in &state.spares {
+            usage.blocks += 1;
+            usage.bytes += spare.size;
+            usage.free += spare.size;
+            usage.largest_free = usage.largest_free.max(spare.size);
         }
         usage
     }
@@ -435,6 +535,54 @@ impl Heap {
 }
 
 impl State {
+    /// A wholly-free block of exactly `size`, if the cache holds one.
+    fn take_spare(&mut self, size: u64) -> Option<Spare> {
+        let at = self.spares.iter().position(|spare| spare.size == size)?;
+        Some(self.spares.remove(at))
+    }
+
+    fn spare_bytes(&self) -> u64 {
+        self.spares.iter().map(|spare| spare.size).sum()
+    }
+
+    /// Keep `spare` for reuse, evicting the oldest until it fits `budget`. A
+    /// size already cached gives the newcomer back: one of each is enough.
+    fn keep_spare(&mut self, spare: Spare, budget: u64) -> Vec<Spare> {
+        let mut evicted = Vec::new();
+        if self.spares.iter().any(|kept| kept.size == spare.size) {
+            evicted.push(spare);
+            return evicted;
+        }
+        while !self.spares.is_empty() && self.spare_bytes().saturating_add(spare.size) > budget {
+            evicted.push(self.spares.remove(0));
+        }
+        if spare.size <= budget {
+            self.spares.push(spare);
+        } else {
+            evicted.push(spare);
+        }
+        evicted
+    }
+
+    /// The spare blocks nothing has asked for since `idle`.
+    fn take_idle_spares(
+        &mut self,
+        now: std::time::Instant,
+        idle: std::time::Duration,
+    ) -> Vec<Spare> {
+        let mut gone = Vec::new();
+        let mut kept = Vec::with_capacity(self.spares.len());
+        for spare in self.spares.drain(..) {
+            if now.saturating_duration_since(spare.freed) >= idle {
+                gone.push(spare);
+            } else {
+                kept.push(spare);
+            }
+        }
+        self.spares = kept;
+        gone
+    }
+
     fn place(&mut self, mut block: Block) -> usize {
         self.generations += 1;
         block.generation = self.generations;
@@ -619,6 +767,15 @@ mod tests {
         }
     }
 
+    fn spare(size: u64) -> Spare {
+        Spare {
+            memory: vk::DeviceMemory::null(),
+            contents: std::ptr::null_mut(),
+            size,
+            freed: std::time::Instant::now(),
+        }
+    }
+
     #[test]
     fn a_heap_names_the_priority_its_blocks_are_allocated_with() {
         let heap = Heap::new(0, false, 1 << 30, BlockSizing::Shared).with_priority(Some(0.75));
@@ -645,6 +802,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         let first = state.carve(8, 1, false).expect("room");
         assert_eq!(first.offset, 0);
@@ -664,6 +822,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         let allocation = state.carve(128, 1, false).expect("room");
         assert_eq!(allocation.block, Some(1), "the tighter free range wins");
@@ -716,6 +875,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         assert!(
             state.carve(1 << 20, 1, true).is_none(),
@@ -742,6 +902,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         let first = state.carve(128, 1, false).expect("room");
         assert!(first.pristine);
@@ -753,8 +914,8 @@ mod tests {
         assert!(!again.pristine);
     }
 
-    /// Trimming is the pressure path: it gives back every empty block, where
-    /// `free` keeps one for reuse, and never a dedicated block.
+    /// Trimming is the pressure path: it gives back every empty block and
+    /// every spare, where `free` keeps both for reuse.
     #[test]
     fn trimming_takes_every_empty_block_but_not_a_dedicated_one() {
         let mut state = State {
@@ -762,10 +923,58 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         state.dedicated.push(2);
         state.carve(64, 1, false).expect("room");
         assert_eq!(state.empty_blocks(), [1]);
+    }
+
+    #[test]
+    fn a_spare_is_taken_only_for_its_exact_size() {
+        let mut state = State::default();
+        state.spares.push(spare(4096));
+        assert!(state.take_spare(2048).is_none());
+        assert!(state.take_spare(4096).is_some());
+        assert!(state.take_spare(4096).is_none(), "it is taken once");
+    }
+
+    #[test]
+    fn a_new_spare_size_evicts_the_oldest_to_stay_within_budget() {
+        let mut state = State::default();
+        assert!(state.keep_spare(spare(6 << 20), 8 << 20).is_empty());
+        let evicted = state.keep_spare(spare(4 << 20), 8 << 20);
+        assert_eq!(evicted.len(), 1, "the 6 MiB spare makes room");
+        assert_eq!(evicted[0].size, 6 << 20);
+        assert_eq!(state.spare_bytes(), 4 << 20);
+    }
+
+    #[test]
+    fn a_second_spare_of_one_size_is_given_back() {
+        let mut state = State::default();
+        assert!(state.keep_spare(spare(4096), 1 << 20).is_empty());
+        let evicted = state.keep_spare(spare(4096), 1 << 20);
+        assert_eq!(evicted.len(), 1, "one of each size is cached");
+        assert_eq!(state.spares.len(), 1);
+    }
+
+    #[test]
+    fn an_idle_spare_is_given_back_once_its_time_passes() {
+        let mut state = State::default();
+        state.spares.push(spare(4096));
+        let now = std::time::Instant::now();
+        assert!(
+            state
+                .take_idle_spares(now, std::time::Duration::from_secs(60))
+                .is_empty()
+        );
+        let later = now + std::time::Duration::from_secs(61);
+        assert_eq!(
+            state
+                .take_idle_spares(later, std::time::Duration::from_secs(60))
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -775,6 +984,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         state.blocks[0].size = 0;
         state.blocks[0].free.clear();
@@ -815,6 +1025,7 @@ mod tests {
             dedicated: Vec::new(),
             generations: 0,
             failed_large_requests: 0,
+            spares: Vec::new(),
         };
         let mut taken = Vec::new();
         while let Some(allocation) = state.carve(128, 1, false) {
